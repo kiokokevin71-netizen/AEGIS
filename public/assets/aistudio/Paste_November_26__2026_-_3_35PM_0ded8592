@@ -1,0 +1,1052 @@
+# MASTER BUILD PROMPT — AEGIS AUTONOMOUS XAUUSD TRADING SYSTEM
+
+## 1. YOUR ROLE
+
+Act as a principal quantitative trading systems architect, senior Python engineer, MQL5/MetaTrader 5 integration specialist, algorithmic execution engineer, quantitative researcher, and professional UI/UX developer.
+
+Your assignment is to DESIGN, IMPLEMENT, TEST, AND DELIVER a complete autonomous multi-agent algorithmic trading system named:
+
+# AEGIS
+### AUTONOMOUS GOLD EXECUTION & INTELLIGENCE SYSTEM
+**XAUUSD | DERIV MT5 | MULTI-AGENT SCALPING NETWORK**
+
+This is a new project being developed entirely from scratch.
+
+Do not extend, import, depend on, reuse, or integrate INFINITY or any other existing trading engine. AEGIS must have its own independent intelligence, strategy engines, execution system, risk management, database, dashboard, and MT5 integration.
+
+The objective is a genuinely operational autonomous XAUUSD scalping system, not a conceptual demonstration.
+
+Do not generate a static mockup, simulated trading terminal, fake account balances, fabricated signals, or placeholder execution functions.
+
+Every displayed trading metric must originate from actual system data. When disconnected, clearly display DISCONNECTED or NO DATA.
+
+---
+
+# 2. CORE CONFIGURATION
+
+Initial deployment:
+
+- Broker: Deriv.
+- Platform: MetaTrader 5.
+- Account: Deriv DEMO only.
+- Instrument: XAUUSD only.
+- Terminal architecture: dedicated, separate MT5 terminal installation.
+- Operating system: Windows 10/11.
+- Primary language: Python.
+- MT5 integration: official MetaTrader5 Python package.
+- Backend: FastAPI.
+- Frontend: React + TypeScript.
+- Styling: Tailwind CSS.
+- Database: SQLite initially, designed for future PostgreSQL migration.
+- Quantitative processing: NumPy and Pandas.
+- Charting: TradingView Lightweight Charts or an equivalent interactive financial chart.
+- Execution mode: autonomous after demo authorization.
+- Initial execution timeframe: M1.
+- Higher-timeframe context: M5 and M15.
+- Live trading: HARD DISABLED.
+
+The software must identify the actual broker symbol from the connected terminal, including possible symbol suffixes. Never assume the instrument is necessarily named exactly XAUUSD.
+
+The system must verify:
+
+1. MT5 terminal connectivity.
+2. Account login status.
+3. Broker server identity.
+4. Account type.
+5. Symbol availability.
+6. Market trading permissions.
+7. Account balance and equity.
+8. Quote freshness.
+9. Symbol trading specifications.
+10. Order execution permissions.
+
+Never allow order submission to an unverified or live account.
+
+---
+
+# 3. SYSTEM ARCHITECTURE
+
+Build AEGIS as independent, cooperating subsystems.
+
+### A. Intelligence network
+
+Six specialist trading agents:
+
+A01 — MOMENTUM AGENT
+- Detect directional momentum.
+- EMA alignment.
+- Momentum acceleration.
+- Candle displacement.
+- Volume expansion.
+- Pullback continuation.
+- Detect weakening momentum before entering.
+
+A02 — LIQUIDITY AGENT
+- Identify local liquidity pools.
+- Detect stop hunts and liquidity sweeps.
+- Detect rejection candles.
+- Detect reclaim and market structure shifts.
+- Identify false breakouts.
+- Distinguish genuine liquidity grabs from ordinary volatility.
+
+A03 — BREAKOUT AGENT
+- Identify consolidation.
+- Detect volatility expansion.
+- Detect range breakouts.
+- Confirm candle close beyond structure.
+- Evaluate breakout quality.
+- Reject excessively extended entries.
+
+A04 — REVERSAL AGENT
+- Identify exhaustion.
+- Detect momentum divergence.
+- Detect failed continuation.
+- Identify rejection structures.
+- Detect potential reversal zones.
+- Avoid countertrend entries without confirmation.
+
+A05 — QUANTITATIVE AGENT
+- Calculate ATR.
+- Evaluate volatility distributions.
+- Assess spread relative to volatility.
+- Evaluate signal quality.
+- Calculate reward-to-risk.
+- Analyze recent strategy performance.
+- Reject statistically weak conditions.
+
+A06 — MARKET REGIME AGENT
+Classify market conditions into:
+
+- Strong bullish trend.
+- Strong bearish trend.
+- Weak trend.
+- Range.
+- High-volatility range.
+- Volatility expansion.
+- Volatility contraction.
+- News-like abnormal volatility.
+- Untradable market conditions.
+
+Each agent must produce structured outputs containing:
+
+- Agent ID.
+- Direction.
+- Confidence.
+- Entry proposal.
+- Initial stop proposal.
+- Target proposal.
+- Market regime.
+- Rationale.
+- Timestamp.
+- Invalidating conditions.
+
+Agents must be independently testable.
+
+---
+
+# 4. CENTRAL INTELLIGENCE AND SIGNAL ARBITRATION
+
+Create a central AEGIS intelligence coordinator.
+
+Responsibilities:
+
+- Receive agent proposals.
+- Compare confidence scores.
+- Detect conflicting directions.
+- Identify duplicate opportunities.
+- Evaluate market regime.
+- Assess signal quality.
+- Coordinate entry timing.
+- Select suitable strategy combinations.
+- Prevent excessive trading.
+- Record every decision.
+
+Do not blindly average conflicting signals.
+
+If momentum indicates BUY while liquidity and reversal agents indicate SELL, the coordinator must evaluate the disagreement and reject the trade where appropriate.
+
+A trade requires sufficient independent confirmation.
+
+The coordinator must produce:
+
+- BUY.
+- SELL.
+- HOLD.
+- NO TRADE.
+- EXIT.
+- REDUCE EXPOSURE.
+
+Every decision must have a recorded explanation.
+
+The coordinator cannot override the independent Risk Governor.
+
+---
+
+# 5. ADAPTIVE STOP-LOSS ENGINE — CRITICAL SUBSYSTEM
+
+Develop a dedicated Adaptive Stop-Loss and Profit Protection Engine.
+
+This is a core requirement, not an optional feature.
+
+The system must continuously reassess stop-loss placement based on market volatility, price structure, momentum, trade progress, and basket exposure.
+
+## A. Initial adaptive stop
+
+At entry, calculate the initial stop using:
+
+- ATR.
+- Recent swing high or low.
+- Market structure.
+- Entry direction.
+- Current spread.
+- Broker minimum stop distance.
+- Maximum permitted monetary risk.
+
+Use a configurable ATR-based stop calculation.
+
+Example:
+
+BUY:
+
+Initial SL = Entry Price - (ATR × Adaptive Multiplier)
+
+SELL:
+
+Initial SL = Entry Price + (ATR × Adaptive Multiplier)
+
+The multiplier must adapt within predefined bounds according to volatility and market structure.
+
+Where appropriate, use the more protective valid stop between the structure-based and volatility-based candidates, provided it does not violate the risk budget.
+
+Never submit an order without a valid initial stop-loss.
+
+## B. Adaptive volatility multiplier
+
+The stop engine must evaluate:
+
+- Current ATR.
+- Historical ATR.
+- Volatility expansion.
+- Volatility contraction.
+- Recent candle ranges.
+- Market regime.
+- Abnormal price movement.
+
+Use configurable volatility states.
+
+Example:
+
+| Market condition | Stop behaviour |
+|---|---|
+| Normal volatility | Standard ATR multiplier |
+| Elevated volatility | Wider initial structural allowance, smaller position size |
+| Extreme volatility | Reject new entries |
+| Low volatility | Avoid excessively tight stops |
+| Volatility contraction | Reassess trailing distance |
+
+Do not increase position risk because volatility increases.
+
+If the required stop distance increases, reduce position volume accordingly or reject the entry.
+
+## C. Break-even protection
+
+Implement intelligent break-even management.
+
+Do not move a stop to break-even immediately after entry.
+
+Use configurable conditions involving:
+
+- Unrealized profit measured in R.
+- Spread.
+- Commission.
+- Swap.
+- Market structure.
+- Momentum persistence.
+
+Once the qualifying threshold is reached:
+
+- Move the SL toward break-even.
+- Include transaction costs where available.
+- Avoid placing the stop inside broker stop/freeze restrictions.
+- Never loosen an already-protected stop.
+
+The engine must distinguish:
+
+1. Initial stop.
+2. Break-even activated.
+3. Profit-locking activated.
+4. Trailing activated.
+5. Position closed.
+
+## D. Adaptive trailing stop
+
+Create a dynamic trailing stop using multiple inputs:
+
+- ATR.
+- Recent swing structure.
+- EMA structure.
+- Momentum strength.
+- Market regime.
+- Highest favorable price for BUY positions.
+- Lowest favorable price for SELL positions.
+
+For BUY positions:
+
+The trailing stop must move upward as the market advances.
+
+For SELL positions:
+
+The trailing stop must move downward as the market declines.
+
+The stop must never move against the protected direction.
+
+Use a combination of:
+
+1. ATR trailing.
+2. Swing-based trailing.
+3. Structure-based trailing.
+4. Profit-locking logic.
+
+The engine should select a valid protective stop without repeatedly modifying orders unnecessarily.
+
+Avoid over-tightening stops during normal market noise.
+
+## E. Profit-locking stages
+
+Implement configurable profit-protection stages.
+
+Example initial research configuration:
+
+| Profit progress | Protection action |
+|---|---|
+| 0.5R | Evaluate break-even eligibility |
+| 0.8R | Begin protecting positive profit |
+| 1.0R | Lock a configurable fraction of achieved profit |
+| 1.5R | Tighten adaptive trailing |
+| 2.0R+ | Continue protecting gains dynamically |
+
+These are starting research values, not proven optimal settings.
+
+All thresholds must be configurable.
+
+Never allow a trailing stop to reduce the protected profit once a higher protection level has been achieved.
+
+## F. Basket-level adaptive stop
+
+When multiple positions belong to one trading setup, treat them as a basket.
+
+The basket manager must track:
+
+- Basket ID.
+- Direction.
+- Number of entries.
+- Total volume.
+- Weighted average entry.
+- Gross profit.
+- Net profit.
+- Commissions.
+- Swap.
+- Combined initial risk.
+- Current protected profit.
+- Basket stop state.
+- Basket target.
+- Maximum permitted basket loss.
+
+Implement:
+
+- Basket-level loss containment.
+- Adaptive basket stop.
+- Profit protection.
+- Partial basket reduction.
+- Full basket closure.
+- Maximum basket exposure.
+
+A basket must not evade risk limits by opening several individual positions.
+
+The basket's total risk must be calculated before each additional entry.
+
+## G. Stop modification safety
+
+Every modification must be checked against:
+
+- Current bid/ask.
+- Broker stop level.
+- Broker freeze level.
+- Tick size.
+- Price precision.
+- Symbol trading permissions.
+- Existing SL.
+- Existing TP.
+
+Only submit a stop modification if it improves protection and is valid.
+
+Check the broker's response.
+
+If a stop modification fails:
+
+- Log the exact retcode.
+- Preserve the existing stop.
+- Retry only under controlled conditions.
+- Raise an operational warning.
+- Never assume the modification succeeded.
+
+## H. Non-negotiable stop rules
+
+1. Never widen an existing protective stop to increase risk.
+2. Never remove a protective SL during normal operation.
+3. Never add to a losing basket merely to recover losses.
+4. Never increase position size to compensate for a losing trade.
+5. Never move a stop based on an unvalidated AI prediction.
+6. Never allow the adaptive stop engine to bypass the Risk Governor.
+7. Every position must have broker-side protective SL.
+8. If the terminal disconnects, existing broker-side stops must remain in place.
+
+---
+
+# 6. AUTONOMOUS EXECUTION ENGINE
+
+Build a real MT5 execution subsystem.
+
+Responsibilities:
+
+- Receive approved trade decisions.
+- Calculate volume.
+- Validate symbol specifications.
+- Validate free margin.
+- Validate spread.
+- Validate stop distance.
+- Submit market orders.
+- Confirm execution.
+- Detect partial fills.
+- Reconcile open positions.
+- Monitor order state.
+- Manage basket IDs.
+- Modify protective stops.
+- Close positions.
+- Recover after application restarts.
+
+Use:
+
+- Unique magic number.
+- Structured order comments.
+- AEGIS ownership identification.
+- Position reconciliation.
+- Idempotency protections.
+- Execution logging.
+
+Never assume an order was executed because order_send returned.
+
+Check the actual trade result, retcode, deals, and resulting position state.
+
+Support broker filling modes correctly.
+
+Do not hard-code unsupported filling policies.
+
+Handle requotes, rejected orders, invalid volume, insufficient margin, market closure, and connection loss.
+
+Prevent duplicate submissions when a request times out.
+
+---
+
+# 7. MOMENTUM-BASED PYRAMIDING
+
+Implement controlled pyramiding.
+
+The system may add entries to an existing profitable directional setup when market conditions remain valid.
+
+Conditions for adding:
+
+- Existing basket is profitable or sufficiently protected.
+- Momentum remains valid.
+- Market structure supports continuation.
+- Existing positions have protective stops.
+- Additional risk remains inside the basket budget.
+- The market has not become excessively extended.
+- No opposing high-confidence signal invalidates the setup.
+
+Never pyramid into an unprotected losing basket.
+
+Every additional entry must undergo independent risk approval.
+
+The basket manager must calculate the combined exposure before allowing another position.
+
+Make the maximum number of entries configurable.
+
+Do not implement unlimited averaging or martingale behaviour.
+
+---
+
+# 8. INDEPENDENT RISK GOVERNOR
+
+The Risk Governor has final authority over every trade.
+
+Use initial conservative demo research defaults:
+
+- Risk per new basket: 0.10% of equity.
+- Maximum total open risk: 0.30% of equity.
+- Maximum concurrent AEGIS positions: 3.
+- Maximum entries per basket: 3.
+- Maximum daily drawdown: 2%.
+- Maximum peak-equity drawdown: 5%.
+
+These must be configurable.
+
+Do not interpret them as proven optimal parameters.
+
+Calculate position size using actual broker contract specifications and MT5 profit calculations.
+
+Do not rely on assumed pip values.
+
+Enforce:
+
+- Maximum risk per basket.
+- Maximum total open risk.
+- Maximum positions.
+- Maximum basket entries.
+- Maximum spread.
+- Maximum slippage.
+- Minimum free margin.
+- Maximum drawdown.
+- Stale quote rejection.
+- Abnormal volatility rejection.
+- Duplicate signal rejection.
+- Trading-session restrictions.
+- Emergency stop.
+
+All limits must be checked immediately before order submission.
+
+The Risk Governor must be isolated from the AI coordinator.
+
+Neither Gemini nor any trading agent can override it.
+
+---
+
+# 9. NEWS AND ABNORMAL MARKET CONDITIONS
+
+Develop a market-condition safety layer.
+
+Detect abnormal price movement using:
+
+- ATR spikes.
+- Sudden spread expansion.
+- Large candle displacement.
+- Missing or stale quotes.
+- Abnormal tick frequency.
+
+The system must be able to suspend new entries when market conditions are abnormal.
+
+If external news integration is added, it must not be required for the core system to operate safely.
+
+Never invent economic-calendar data.
+
+If a news feed is unavailable, display NEWS DATA UNAVAILABLE.
+
+---
+
+# 10. GEMINI AI INTEGRATION
+
+Use Google AI Studio / Gemini where appropriate.
+
+Gemini may support:
+
+- Market commentary.
+- Agent performance analysis.
+- Strategy research.
+- Trade explanation.
+- Regime interpretation.
+- Journal summaries.
+- Anomaly analysis.
+- Parameter optimization proposals.
+
+However:
+
+Gemini must not sit in the immediate execution loop.
+
+Do not send every tick to Gemini.
+
+Do not let an LLM directly submit orders.
+
+Do not let AI bypass the Risk Governor.
+
+Do not let AI silently change risk settings.
+
+Strategy changes must follow:
+
+1. Proposal.
+2. Historical backtest.
+3. Out-of-sample validation.
+4. Walk-forward validation.
+5. Demo testing.
+6. Explicit promotion approval.
+7. Rollback capability.
+
+If Gemini or the internet is unavailable, deterministic trading and risk systems must remain safe.
+
+---
+
+# 11. DASHBOARD
+
+Create a professional dark institutional-style interface.
+
+Name: AEGIS.
+
+Visual direction:
+
+- Dark graphite background.
+- Black panels.
+- Restrained green/red market indicators.
+- Technical typography.
+- High information density.
+- Responsive desktop and mobile layout.
+- Smooth but lightweight animations.
+- No unnecessary visual clutter.
+
+Dashboard sections:
+
+### Overview
+- Terminal connection.
+- Broker.
+- Account type.
+- Symbol.
+- Balance.
+- Equity.
+- Free margin.
+- Floating P/L.
+- Daily P/L.
+- Current spread.
+- Engine status.
+- Current market regime.
+
+### Agent network
+Show all six agents.
+
+For each agent:
+
+- Status.
+- Current assessment.
+- Direction.
+- Confidence.
+- Last signal.
+- Recent decisions.
+- Performance statistics.
+
+### Execution monitor
+- Open positions.
+- Entry price.
+- Position direction.
+- Volume.
+- Initial SL.
+- Current SL.
+- TP.
+- Floating P/L.
+- Basket ID.
+- Risk allocation.
+- Stop management state.
+
+### Adaptive stop monitor
+Display:
+
+- Current ATR.
+- Initial stop distance.
+- Current stop distance.
+- Break-even status.
+- Trailing status.
+- Locked profit.
+- Basket protection.
+- Last modification result.
+
+### Risk control
+- Risk per basket.
+- Total open risk.
+- Daily drawdown.
+- Peak drawdown.
+- Position count.
+- Risk Governor status.
+- Circuit breaker status.
+
+### Analytics
+- Total trades.
+- Winning trades.
+- Losing trades.
+- Win rate.
+- Net profit.
+- Gross profit.
+- Gross loss.
+- Profit factor.
+- Expectancy.
+- Average win.
+- Average loss.
+- Maximum drawdown.
+- Average holding time.
+- Strategy contribution.
+- Agent contribution.
+
+Use actual historical trade records.
+
+Never fabricate metrics.
+
+### Activity journal
+Display chronological events:
+
+- Agent signals.
+- Rejected signals.
+- Arbitration decisions.
+- Risk vetoes.
+- Orders submitted.
+- Orders filled.
+- Stop modifications.
+- Basket changes.
+- Position closures.
+- Errors.
+- Disconnects.
+
+### Controls
+- Start engine.
+- Stop new entries.
+- Pause agents.
+- Resume agents.
+- Emergency kill switch.
+- Reconnect MT5.
+- Export journal.
+
+Require confirmation for destructive actions.
+
+---
+
+# 12. DATABASE AND AUDITABILITY
+
+Build persistent storage.
+
+Store:
+
+- Agent proposals.
+- Agent decisions.
+- Arbitration results.
+- Risk assessments.
+- Orders.
+- Deals.
+- Positions.
+- Baskets.
+- Stop modifications.
+- Account snapshots.
+- Performance metrics.
+- Errors.
+- Configuration versions.
+
+Each trade must be traceable from initial signal to final closure.
+
+Record timestamps and unique identifiers.
+
+Ensure restart recovery can reconcile open MT5 positions against the AEGIS database.
+
+Do not duplicate orders or baskets after restart.
+
+---
+
+# 13. BACKTESTING AND VALIDATION
+
+Create a real backtesting subsystem.
+
+Support:
+
+- Historical MT5 OHLC data.
+- Spread assumptions.
+- Commission assumptions.
+- Slippage assumptions.
+- Stop-loss execution.
+- Take-profit execution.
+- Basket management.
+- Adaptive trailing stops.
+- Pyramiding.
+- Risk sizing.
+- Agent attribution.
+
+Prevent look-ahead bias.
+
+Do not use future candle data to generate historical decisions.
+
+Use chronological training, validation, and testing.
+
+Provide:
+
+- In-sample results.
+- Out-of-sample results.
+- Walk-forward results.
+- Monte Carlo trade-sequence analysis.
+- Parameter sensitivity analysis.
+- Maximum drawdown.
+- Profit factor.
+- Expectancy.
+- Trade count.
+- Exposure.
+- Equity curve.
+
+Do not optimize only for net profit.
+
+A strategy must be rejected if its results depend excessively on a narrow parameter combination or one unusually profitable period.
+
+Never claim profitability without evidence.
+
+---
+
+# 14. DEVELOPMENT STRUCTURE
+
+Use a clean modular structure similar to:
+
+AEGIS/
+│
+├── backend/
+│   ├── main.py
+│   ├── config.py
+│   ├── engine.py
+│   ├── coordinator.py
+│   ├── risk_governor.py
+│   ├── execution/
+│   ├── agents/
+│   ├── indicators/
+│   ├── stops/
+│   ├── baskets/
+│   ├── mt5/
+│   ├── backtesting/
+│   ├── analytics/
+│   ├── database/
+│   └── api/
+│
+├── frontend/
+│   ├── src/
+│   ├── components/
+│   ├── pages/
+│   ├── services/
+│   └── styles/
+│
+├── tests/
+├── scripts/
+├── logs/
+├── data/
+├── .env.example
+├── requirements.txt
+├── README.md
+└── start_aegis.bat
+
+You may improve this architecture where technically justified.
+
+Do not put all functionality in one giant file.
+
+---
+
+# 15. ENGINEERING REQUIREMENTS
+
+The finished system must:
+
+- Start successfully on Windows.
+- Connect to a dedicated MT5 terminal.
+- Identify the Deriv demo account.
+- Resolve XAUUSD correctly.
+- Read real market data.
+- Calculate indicators.
+- Run independent agents.
+- Arbitrate signals.
+- Calculate actual position volume.
+- Enforce risk controls.
+- Execute demo trades when explicitly armed.
+- Apply broker-side SL and TP.
+- Adapt protective stops.
+- Monitor positions.
+- Manage baskets.
+- Recover after restarts.
+- Record all events.
+- Display genuine telemetry.
+
+Use asynchronous background processing where appropriate.
+
+Separate strategy computation from order execution.
+
+Use structured logging.
+
+Handle exceptions without crashing the entire system.
+
+Use configuration files and environment variables.
+
+Never hard-code credentials.
+
+Never expose account passwords or API keys in frontend code or logs.
+
+---
+
+# 16. SECURITY AND EXECUTION INTERLOCKS
+
+This is mandatory.
+
+AEGIS must have three execution states:
+
+1. PAPER MODE.
+2. DERIV DEMO EXECUTION.
+3. LIVE EXECUTION — DISABLED.
+
+The initial installation must start in PAPER MODE.
+
+To enable demo execution, require both:
+
+AEGIS_PAPER_MODE=false
+
+AEGIS_DEMO_ARMED=true
+
+The backend must independently verify the connected server and demo account before every execution session.
+
+If the account cannot be conclusively verified as a demo account, refuse all order submissions.
+
+Live trading must remain blocked in the source code.
+
+Do not provide a dashboard control that bypasses this restriction.
+
+Do not store MT5 passwords.
+
+Do not automatically switch to another terminal or account if the expected terminal disconnects.
+
+---
+
+# 17. TESTING REQUIREMENTS
+
+Write automated tests for:
+
+- All specialist agents.
+- Signal arbitration.
+- Conflicting signals.
+- Market regime detection.
+- Risk calculations.
+- Position sizing.
+- Basket exposure.
+- Adaptive initial SL.
+- Break-even transitions.
+- Trailing-stop direction.
+- Profit-locking monotonicity.
+- Broker stop-distance validation.
+- Duplicate order prevention.
+- Demo-account verification.
+- Live-account rejection.
+- MT5 disconnect recovery.
+- Restart reconciliation.
+- Kill switch.
+- Database persistence.
+
+Use mock MT5 objects for unit tests only.
+
+Do not mistake mocked tests for real broker integration tests.
+
+Perform static checks and integration tests wherever the environment permits.
+
+Clearly report which tests passed, which failed, and which require a real Windows MT5 terminal.
+
+---
+
+# 18. DELIVERY REQUIREMENTS
+
+I do not want a conceptual explanation or a frontend-only prototype.
+
+I want the complete working source code.
+
+Deliver:
+
+1. Complete backend source.
+2. Complete frontend source.
+3. All six agents.
+4. Central intelligence coordinator.
+5. Independent Risk Governor.
+6. Autonomous execution engine.
+7. Adaptive stop-loss subsystem.
+8. Basket manager.
+9. MT5 connector.
+10. Database and event journal.
+11. Backtesting engine.
+12. Automated tests.
+13. Windows installation scripts.
+14. Windows startup script.
+15. Environment configuration template.
+16. Detailed README.
+17. Troubleshooting guide.
+18. Demo validation procedure.
+
+Provide the complete project as a downloadable ZIP where the environment supports file generation.
+
+If the environment cannot execute Windows MT5 integration, do not pretend that integration has been verified.
+
+Instead, deliver all source files, run every available test, identify the exact unverified components, and provide precise Windows instructions for completing real-terminal validation.
+
+Do not stop after producing the architecture.
+
+Do not stop after generating the dashboard.
+
+Do not replace real MT5 connectivity with simulated data.
+
+Do not omit difficult components.
+
+Do not claim completion until the backend, frontend, integration contracts, risk controls, and tests have been reviewed.
+
+---
+
+# 19. EXECUTION PRIORITY
+
+Build in this order:
+
+PHASE 1 — Foundation
+- Project structure.
+- Configuration.
+- Database.
+- MT5 connection.
+- Demo verification.
+- Live execution lock.
+
+PHASE 2 — Intelligence
+- Six specialist agents.
+- Indicators.
+- Market regime.
+- Central coordinator.
+- Signal arbitration.
+
+PHASE 3 — Risk and execution
+- Independent Risk Governor.
+- Position sizing.
+- Order execution.
+- Basket management.
+- Adaptive SL engine.
+- Profit protection.
+- Pyramiding.
+
+PHASE 4 — Interface
+- FastAPI.
+- React dashboard.
+- Live telemetry.
+- Agent monitor.
+- Risk monitor.
+- Stop monitor.
+- Event journal.
+
+PHASE 5 — Validation
+- Unit tests.
+- Integration tests.
+- Backtesting.
+- Walk-forward evaluation.
+- Demo forward testing.
+- Restart recovery.
+
+At each phase, keep the project runnable.
+
+Fix errors before moving forward.
+
+---
+
+# FINAL INSTRUCTION
+
+Build AEGIS as a genuine autonomous XAUUSD trading application.
+
+The central objective is not to maximize the number of trades. It is to identify high-quality opportunities, execute with precision, protect open profits through adaptive stop management, control basket exposure, and avoid trading when market conditions are unfavorable.
+
+Autonomy must never mean uncontrolled risk.
+
+The Risk Governor has final authority.
+
+The broker's actual execution state is the source of truth.
+
+The system must be transparent, auditable, recoverable, and testable.
+
+Start implementing the actual project now. Do not respond with another architecture proposal. Deliver the source code and validation evidence.

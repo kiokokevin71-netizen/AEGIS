@@ -1,0 +1,6 @@
+{
+  "name": "AEGIS",
+  "description": "Autonomous XAUUSD multi-agent trading dashboard and real-time Deriv account telemetry system.",
+  "requestFramePermissions": [],
+  "majorCapabilities": ["MAJOR_CAPABILITY_SERVER_SIDE_GEMINI_API"]
+}
