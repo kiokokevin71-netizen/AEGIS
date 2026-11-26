@@ -28,11 +28,13 @@ import androidx.compose.material.icons.filled.Dashboard
 import androidx.compose.material.icons.filled.ListAlt
 import androidx.compose.material.icons.filled.Settings
 import androidx.compose.material.icons.filled.Shield
+import androidx.compose.material.icons.filled.Speed
 import androidx.compose.material.icons.outlined.AccountBalanceWallet
 import androidx.compose.material.icons.outlined.CandlestickChart
 import androidx.compose.material.icons.outlined.Dashboard
 import androidx.compose.material.icons.outlined.ListAlt
 import androidx.compose.material.icons.outlined.Shield
+import androidx.compose.material.icons.outlined.Speed
 import androidx.compose.material3.Icon
 import androidx.compose.material3.IconButton
 import androidx.compose.material3.MaterialTheme
@@ -72,6 +74,7 @@ import com.example.ui.screens.LogsScreen
 import com.example.ui.screens.MarketsScreen
 import com.example.ui.screens.PortfolioScreen
 import com.example.ui.screens.RiskScreen
+import com.example.ui.screens.TradingDashboard
 import com.example.ui.theme.AegisBackground
 import com.example.ui.theme.AegisBorderGlow
 import com.example.ui.theme.AegisBorderSubtle
@@ -94,6 +97,7 @@ private enum class AegisDestination(
     val unselectedIcon: ImageVector
 ) {
     DASHBOARD("dashboard", "Dashboard", Icons.Filled.Dashboard, Icons.Outlined.Dashboard),
+    TRADING_DASHBOARD("trading_dashboard", "Trading", Icons.Filled.Speed, Icons.Outlined.Speed),
     MARKETS("markets", "Markets", Icons.Filled.CandlestickChart, Icons.Outlined.CandlestickChart),
     RISK("risk", "Risk", Icons.Filled.Shield, Icons.Outlined.Shield),
     PORTFOLIO("portfolio", "Portfolio", Icons.Filled.AccountBalanceWallet, Icons.Outlined.AccountBalanceWallet),
@@ -147,6 +151,14 @@ fun AegisApp(viewModel: AegisViewModel) {
             topBar = {
                 AegisTopHeader(
                     state = state,
+                    isOnTradingDashboard = currentRoute == AegisDestination.TRADING_DASHBOARD.route,
+                    onToggleTradingDashboard = {
+                        if (currentRoute == AegisDestination.TRADING_DASHBOARD.route) {
+                            navigateTo(AegisDestination.DASHBOARD.route)
+                        } else {
+                            navigateTo(AegisDestination.TRADING_DASHBOARD.route)
+                        }
+                    },
                     onOpenConnect = { showConnectSheet = true }
                 )
             },
@@ -157,7 +169,14 @@ fun AegisApp(viewModel: AegisViewModel) {
                         contentColor = AegisTextPrimary,
                         windowInsets = WindowInsets.navigationBars
                     ) {
-                        AegisDestination.entries.forEach { dest ->
+                        val barDestinations = listOf(
+                            AegisDestination.DASHBOARD,
+                            AegisDestination.MARKETS,
+                            AegisDestination.RISK,
+                            AegisDestination.PORTFOLIO,
+                            AegisDestination.LOGS
+                        )
+                        barDestinations.forEach { dest ->
                             val selected = currentRoute == dest.route
                             NavigationBarItem(
                                 selected = selected,
@@ -260,6 +279,15 @@ fun AegisApp(viewModel: AegisViewModel) {
                             onNavigateToRisk = { navigateTo(AegisDestination.RISK.route) }
                         )
                     }
+                    composable(AegisDestination.TRADING_DASHBOARD.route) {
+                        TradingDashboard(
+                            state = state,
+                            onBack = { navigateTo(AegisDestination.DASHBOARD.route) },
+                            onOpenConnectSheet = { showConnectSheet = true },
+                            onRefresh = { viewModel.refreshAccountData() },
+                            onClosePosition = { viewModel.closePosition(it) }
+                        )
+                    }
                     composable(AegisDestination.MARKETS.route) {
                         MarketsScreen(
                             state = state,
@@ -300,6 +328,8 @@ fun AegisApp(viewModel: AegisViewModel) {
 @Composable
 private fun AegisTopHeader(
     state: AegisUiState,
+    isOnTradingDashboard: Boolean,
+    onToggleTradingDashboard: () -> Unit,
     onOpenConnect: () -> Unit
 ) {
     val acc = state.account
@@ -370,17 +400,30 @@ private fun AegisTopHeader(
             }
         }
 
-        StatusPillBadge(
-            text = when (acc.connectionStatus) {
-                ConnectionStatus.CONNECTED -> "LIVE STREAM"
-                ConnectionStatus.CONNECTING -> "SYNCING"
-                ConnectionStatus.ERROR -> "ERROR"
-                ConnectionStatus.DISCONNECTED -> "DISCONNECTED"
-            },
-            accentColor = statusColor,
-            modifier = Modifier
-                .clickable(onClick = onOpenConnect)
-                .testTag("header_status_pill")
-        )
+        Row(
+            verticalAlignment = Alignment.CenterVertically,
+            horizontalArrangement = Arrangement.spacedBy(6.dp)
+        ) {
+            StatusPillBadge(
+                text = "TradingDashboard",
+                accentColor = if (isOnTradingDashboard) AegisCyan else AegisTextSecondary,
+                showDot = false,
+                modifier = Modifier
+                    .clickable(onClick = onToggleTradingDashboard)
+                    .testTag("header_trading_dashboard_button")
+            )
+            StatusPillBadge(
+                text = when (acc.connectionStatus) {
+                    ConnectionStatus.CONNECTED -> "LIVE"
+                    ConnectionStatus.CONNECTING -> "SYNC"
+                    ConnectionStatus.ERROR -> "ERR"
+                    ConnectionStatus.DISCONNECTED -> "OFFLINE"
+                },
+                accentColor = statusColor,
+                modifier = Modifier
+                    .clickable(onClick = onOpenConnect)
+                    .testTag("header_status_pill")
+            )
+        }
     }
 }
