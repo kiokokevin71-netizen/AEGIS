@@ -11,6 +11,7 @@ import com.example.domain.model.OpenPosition
 import com.example.domain.model.SignalDirection
 import com.example.domain.model.StopStage
 import com.example.domain.quant.Indicators
+import com.example.util.DateFormatters
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.Job
@@ -32,8 +33,6 @@ import okhttp3.WebSocket
 import okhttp3.WebSocketListener
 import org.json.JSONArray
 import org.json.JSONObject
-import java.text.SimpleDateFormat
-import java.util.Date
 import java.util.Locale
 import java.util.concurrent.TimeUnit
 import kotlin.math.abs
@@ -47,6 +46,7 @@ data class DerivEventLog(
 class DerivWebSocketClient(
     private val okHttpClient: OkHttpClient = OkHttpClient.Builder()
         .readTimeout(0, TimeUnit.MILLISECONDS)
+        .connectTimeout(12, TimeUnit.SECONDS)
         .pingInterval(25, TimeUnit.SECONDS)
         .build()
 ) {
@@ -59,7 +59,11 @@ class DerivWebSocketClient(
     private var keepAliveJob: Job? = null
     private var currentToken: String = ""
     private var currentAppId: String = "1089"
+    @Volatile
     private var resolvedSymbol: String = "frxXAUUSD"
+
+    private val positionsLock = Any()
+    private val openPositionsMap = LinkedHashMap<String, OpenPosition>()
 
     private val _account = MutableStateFlow(AccountTelemetry())
     val account: StateFlow<AccountTelemetry> = _account.asStateFlow()
@@ -75,8 +79,6 @@ class DerivWebSocketClient(
 
     private val _events = MutableSharedFlow<DerivEventLog>(extraBufferCapacity = 32)
     val events: SharedFlow<DerivEventLog> = _events.asSharedFlow()
-
-    private val openPositionsMap = LinkedHashMap<String, OpenPosition>()
 
     fun connect(appId: String, apiToken: String) {
         val cleanToken = apiToken.trim()
@@ -119,30 +121,34 @@ class DerivWebSocketClient(
             override fun onClosed(webSocket: WebSocket, code: Int, reason: String) {
                 Log.w(TAG, "WebSocket closed: $code $reason")
                 keepAliveJob?.cancel()
-                _account.update {
-                    it.copy(
-                        connectionStatus = ConnectionStatus.DISCONNECTED,
-                        accountTypeLabel = "DISCONNECTED",
-                        brokerServer = "DISCONNECTED",
-                        statusMessage = reason.ifBlank { "Connection closed ($code)." }
-                    )
+                if (this@DerivWebSocketClient.webSocket === webSocket) {
+                    _account.update {
+                        it.copy(
+                            connectionStatus = ConnectionStatus.DISCONNECTED,
+                            accountTypeLabel = "DISCONNECTED",
+                            brokerServer = "DISCONNECTED",
+                            statusMessage = reason.ifBlank { "Connection closed ($code)." }
+                        )
+                    }
+                    _events.tryEmit(DerivEventLog("Deriv Disconnected", "Socket closed ($code): $reason", isError = true))
                 }
-                _events.tryEmit(DerivEventLog("Deriv Disconnected", "Socket closed ($code): $reason", isError = true))
             }
 
             override fun onFailure(webSocket: WebSocket, t: Throwable, response: Response?) {
                 Log.e(TAG, "WebSocket failure", t)
                 keepAliveJob?.cancel()
-                val msg = t.localizedMessage ?: "Network connection failure"
-                _account.update {
-                    it.copy(
-                        connectionStatus = ConnectionStatus.ERROR,
-                        accountTypeLabel = "DISCONNECTED",
-                        brokerServer = "ERROR",
-                        statusMessage = msg
-                    )
+                if (this@DerivWebSocketClient.webSocket === webSocket) {
+                    val msg = t.localizedMessage ?: "Network connection failure"
+                    _account.update {
+                        it.copy(
+                            connectionStatus = ConnectionStatus.ERROR,
+                            accountTypeLabel = "DISCONNECTED",
+                            brokerServer = "ERROR",
+                            statusMessage = msg
+                        )
+                    }
+                    _events.tryEmit(DerivEventLog("Connection Failure", msg, isError = true))
                 }
-                _events.tryEmit(DerivEventLog("Connection Failure", msg, isError = true))
             }
         })
     }
@@ -153,9 +159,12 @@ class DerivWebSocketClient(
 
     private fun disconnectInternal(emitDisconnected: Boolean, reason: String = "Disconnected") {
         keepAliveJob?.cancel()
-        webSocket?.close(1000, "Client closing")
+        val oldSocket = webSocket
         webSocket = null
-        openPositionsMap.clear()
+        oldSocket?.close(1000, "Client closing")
+        synchronized(positionsLock) {
+            openPositionsMap.clear()
+        }
         if (emitDisconnected) {
             _account.value = AccountTelemetry(
                 connectionStatus = ConnectionStatus.DISCONNECTED,
@@ -224,7 +233,7 @@ class DerivWebSocketClient(
                         )
                     }
                     _events.tryEmit(DerivEventLog("Authorization Failed", message, isError = true))
-                } else if (msgType != "proposal_open_contract") {
+                } else if (msgType != "proposal_open_contract" && code != "AlreadySubscribed") {
                     _events.tryEmit(DerivEventLog("Deriv API [$code]", message, isError = true))
                 }
                 return
@@ -253,8 +262,8 @@ class DerivWebSocketClient(
     private fun onAuthorize(auth: JSONObject) {
         val loginId = auth.optString("loginid")
         val isVirtual = auth.optInt("is_virtual", 0) == 1 || loginId.startsWith("VRTC", ignoreCase = true)
-        val balance = auth.optDouble("balance", 0.0)
-        val currency = auth.optString("currency", "USD")
+        val balance = auth.optDouble("balance", 0.0).takeIf { it.isFinite() } ?: 0.0
+        val currency = auth.optString("currency", "USD").ifBlank { "USD" }
         val fullName = auth.optString("fullname", "")
         val email = auth.optString("email", "")
         val company = auth.optString("landing_company_name", "Deriv")
@@ -290,10 +299,9 @@ class DerivWebSocketClient(
             )
         )
 
-        // Subscribe to real-time balance, active symbols, market candles, ticks, open positions, and closed profit table
         sendJson(JSONObject().put("balance", 1).put("subscribe", 1))
         sendJson(JSONObject().put("active_symbols", "brief").put("product_type", "basic"))
-        subscribeMarketStreams(resolvedSymbol)
+        subscribeMarketStreams(resolvedSymbol, forgetPrevious = false)
         sendJson(JSONObject().put("portfolio", 1))
         sendJson(JSONObject().put("proposal_open_contract", 1).put("subscribe", 1))
         sendJson(
@@ -307,8 +315,10 @@ class DerivWebSocketClient(
         startKeepAlive()
     }
 
-    private fun subscribeMarketStreams(symbol: String) {
-        // M1 live stream + 150 historical bars
+    private fun subscribeMarketStreams(symbol: String, forgetPrevious: Boolean) {
+        if (forgetPrevious) {
+            sendJson(JSONObject().put("forget_all", JSONArray().put("candles").put("ticks")))
+        }
         sendJson(
             JSONObject()
                 .put("ticks_history", symbol)
@@ -319,7 +329,6 @@ class DerivWebSocketClient(
                 .put("style", "candles")
                 .put("subscribe", 1)
         )
-        // M5 context
         sendJson(
             JSONObject()
                 .put("ticks_history", symbol)
@@ -329,7 +338,6 @@ class DerivWebSocketClient(
                 .put("granularity", 300)
                 .put("style", "candles")
         )
-        // M15 context
         sendJson(
             JSONObject()
                 .put("ticks_history", symbol)
@@ -339,13 +347,13 @@ class DerivWebSocketClient(
                 .put("granularity", 900)
                 .put("style", "candles")
         )
-        // Live ticks for bid/ask/quote freshness
         sendJson(JSONObject().put("ticks", symbol).put("subscribe", 1))
     }
 
     private fun onBalance(bal: JSONObject) {
-        val value = bal.optDouble("balance", _account.value.balance ?: 0.0)
-        val currency = bal.optString("currency", _account.value.currency)
+        val rawBal = bal.optDouble("balance")
+        val value = if (rawBal.isFinite()) rawBal else (_account.value.balance ?: 0.0)
+        val currency = bal.optString("currency", _account.value.currency).ifBlank { _account.value.currency }
         val floating = _account.value.floatingPnl
         _account.update {
             it.copy(
@@ -365,10 +373,10 @@ class DerivWebSocketClient(
             val display = item.optString("display_name")
             if (sym.contains("XAUUSD", ignoreCase = true) || display.contains("Gold/USD", ignoreCase = true)) {
                 val isOpen = item.optInt("exchange_is_open", 1) == 1
-                val pip = item.optDouble("pip", 0.01)
+                val pip = item.optDouble("pip", 0.01).takeIf { it.isFinite() && it > 0 } ?: 0.01
                 if (sym != resolvedSymbol) {
                     resolvedSymbol = sym
-                    subscribeMarketStreams(sym)
+                    subscribeMarketStreams(sym, forgetPrevious = true)
                 }
                 _quote.update {
                     it.copy(
@@ -388,15 +396,13 @@ class DerivWebSocketClient(
         val parsed = ArrayList<OhlcCandle>(arr.length())
         for (i in 0 until arr.length()) {
             val c = arr.optJSONObject(i) ?: continue
-            parsed.add(
-                OhlcCandle(
-                    epochSec = c.optLong("epoch"),
-                    open = c.optDouble("open"),
-                    high = c.optDouble("high"),
-                    low = c.optDouble("low"),
-                    close = c.optDouble("close")
-                )
-            )
+            val o = c.optDouble("open")
+            val h = c.optDouble("high")
+            val l = c.optDouble("low")
+            val cl = c.optDouble("close")
+            if (o.isFinite() && h.isFinite() && l.isFinite() && cl.isFinite()) {
+                parsed.add(OhlcCandle(c.optLong("epoch"), o, h, l, cl))
+            }
         }
         if (parsed.isEmpty()) return
 
@@ -416,12 +422,18 @@ class DerivWebSocketClient(
     private fun onOhlcUpdate(ohlc: JSONObject) {
         val gran = ohlc.optInt("granularity", 60)
         if (gran != 60) return
+        val o = ohlc.optDouble("open")
+        val h = ohlc.optDouble("high")
+        val l = ohlc.optDouble("low")
+        val cl = ohlc.optDouble("close")
+        if (!o.isFinite() || !h.isFinite() || !l.isFinite() || !cl.isFinite()) return
+
         val bar = OhlcCandle(
             epochSec = ohlc.optLong("open_time", ohlc.optLong("epoch")),
-            open = ohlc.optDouble("open"),
-            high = ohlc.optDouble("high"),
-            low = ohlc.optDouble("low"),
-            close = ohlc.optDouble("close")
+            open = o,
+            high = h,
+            low = l,
+            close = cl
         )
         _quote.update { current ->
             val list = current.m1Candles.toMutableList()
@@ -436,11 +448,11 @@ class DerivWebSocketClient(
     }
 
     private fun onTick(tick: JSONObject) {
-        val quotePrice = tick.optDouble("quote")
-        val bid = tick.optDouble("bid", quotePrice)
-        val ask = tick.optDouble("ask", quotePrice)
+        val quotePrice = tick.optDouble("quote").takeIf { it.isFinite() } ?: return
+        val bid = tick.optDouble("bid").takeIf { it.isFinite() } ?: quotePrice
+        val ask = tick.optDouble("ask").takeIf { it.isFinite() } ?: quotePrice
         val epochMs = tick.optLong("epoch", System.currentTimeMillis() / 1000L) * 1000L
-        val pip = _quote.value.pipSize.takeIf { it > 0 } ?: 0.01
+        val pip = _quote.value.pipSize.takeIf { it > 0 && it.isFinite() } ?: 0.01
         val spreadPts = abs(ask - bid) / pip
 
         _quote.update { current ->
@@ -474,37 +486,41 @@ class DerivWebSocketClient(
 
     private fun onPortfolio(portfolio: JSONObject) {
         val contracts = portfolio.optJSONArray("contracts") ?: return
-        openPositionsMap.clear()
-        for (i in 0 until contracts.length()) {
-            val c = contracts.optJSONObject(i) ?: continue
-            val contractId = c.optString("contract_id")
-            val sym = c.optString("symbol")
-            val buyPrice = c.optDouble("buy_price", 0.0)
-            val typeStr = c.optString("contract_type", "")
-            val dir = if (typeStr.contains("PUT", true) || typeStr.contains("DOWN", true) || typeStr.contains("SELL", true)) {
-                SignalDirection.SELL
-            } else {
-                SignalDirection.BUY
+        synchronized(positionsLock) {
+            openPositionsMap.clear()
+            for (i in 0 until contracts.length()) {
+                val c = contracts.optJSONObject(i) ?: continue
+                val contractId = c.optString("contract_id")
+                if (contractId.isBlank()) continue
+                val sym = c.optString("symbol")
+                val buyPrice = c.optDouble("buy_price", 0.0).takeIf { it.isFinite() } ?: 0.0
+                val typeStr = c.optString("contract_type", "")
+                val dir = if (typeStr.contains("PUT", true) || typeStr.contains("DOWN", true) || typeStr.contains("SELL", true)) {
+                    SignalDirection.SELL
+                } else {
+                    SignalDirection.BUY
+                }
+                val bal = _account.value.balance
+                val pos = OpenPosition(
+                    contractId = contractId,
+                    basketId = "DRV-${contractId.takeLast(4)}",
+                    symbol = sym,
+                    direction = dir,
+                    volumeOrStake = buyPrice,
+                    entryPrice = 0.0,
+                    currentPrice = 0.0,
+                    initialSl = null,
+                    currentSl = null,
+                    tp = null,
+                    floatingPnl = 0.0,
+                    stopStage = StopStage.INITIAL_STOP,
+                    lockedProfitUsd = 0.0,
+                    riskAllocationPct = if (bal != null && bal > 0) (buyPrice / bal) * 100.0 else 0.0,
+                    openEpochSec = c.optLong("purchase_time", System.currentTimeMillis() / 1000L),
+                    comment = c.optString("shortcode", "")
+                )
+                openPositionsMap[contractId] = pos
             }
-            val pos = OpenPosition(
-                contractId = contractId,
-                basketId = "DRV-${contractId.takeLast(4)}",
-                symbol = sym,
-                direction = dir,
-                volumeOrStake = buyPrice,
-                entryPrice = 0.0,
-                currentPrice = 0.0,
-                initialSl = null,
-                currentSl = null,
-                tp = null,
-                floatingPnl = 0.0,
-                stopStage = StopStage.INITIAL_STOP,
-                lockedProfitUsd = 0.0,
-                riskAllocationPct = if ((_account.value.balance ?: 0.0) > 0) (buyPrice / _account.value.balance!!) * 100.0 else 0.0,
-                openEpochSec = c.optLong("purchase_time", System.currentTimeMillis() / 1000L),
-                comment = c.optString("shortcode", "")
-            )
-            openPositionsMap[contractId] = pos
         }
         publishPositions()
     }
@@ -515,21 +531,24 @@ class DerivWebSocketClient(
         if (contractId.isBlank()) return
         val isSold = c.optInt("is_sold", 0) == 1
         if (isSold) {
-            openPositionsMap.remove(contractId)
+            synchronized(positionsLock) {
+                openPositionsMap.remove(contractId)
+            }
             refreshAccountData()
         } else {
-            val buyPrice = c.optDouble("buy_price", 0.0)
-            val profit = c.optDouble("profit", 0.0)
-            val entrySpot = c.optDouble("entry_spot", 0.0)
-            val currentSpot = c.optDouble("current_spot", entrySpot)
+            val buyPrice = c.optDouble("buy_price", 0.0).takeIf { it.isFinite() } ?: 0.0
+            val profit = c.optDouble("profit", 0.0).takeIf { it.isFinite() } ?: 0.0
+            val entrySpot = c.optDouble("entry_spot", 0.0).takeIf { it.isFinite() } ?: 0.0
+            val currentSpot = c.optDouble("current_spot", entrySpot).takeIf { it.isFinite() } ?: entrySpot
             val typeStr = c.optString("contract_type", "")
             val dir = if (typeStr.contains("PUT", true) || typeStr.contains("DOWN", true) || typeStr.contains("SELL", true)) {
                 SignalDirection.SELL
             } else {
                 SignalDirection.BUY
             }
-            val sl = c.optJSONObject("limit_order")?.optJSONObject("stop_loss")?.optDouble("order_amount")
-            val tp = c.optJSONObject("limit_order")?.optJSONObject("take_profit")?.optDouble("order_amount")
+            val sl = c.optJSONObject("limit_order")?.optJSONObject("stop_loss")?.optDouble("order_amount")?.takeIf { it.isFinite() }
+            val tp = c.optJSONObject("limit_order")?.optJSONObject("take_profit")?.optDouble("order_amount")?.takeIf { it.isFinite() }
+            val bal = _account.value.balance
             val pos = OpenPosition(
                 contractId = contractId,
                 basketId = "DRV-${contractId.takeLast(4)}",
@@ -544,17 +563,21 @@ class DerivWebSocketClient(
                 floatingPnl = profit,
                 stopStage = if (profit > 0) StopStage.PROFIT_LOCKING else StopStage.INITIAL_STOP,
                 lockedProfitUsd = maxOf(0.0, profit * 0.5),
-                riskAllocationPct = if ((_account.value.balance ?: 0.0) > 0) (buyPrice / _account.value.balance!!) * 100.0 else 0.0,
+                riskAllocationPct = if (bal != null && bal > 0) (buyPrice / bal) * 100.0 else 0.0,
                 openEpochSec = c.optLong("date_start", System.currentTimeMillis() / 1000L),
                 comment = c.optString("shortcode", "")
             )
-            openPositionsMap[contractId] = pos
+            synchronized(positionsLock) {
+                openPositionsMap[contractId] = pos
+            }
         }
         publishPositions()
     }
 
     private fun publishPositions() {
-        val list = openPositionsMap.values.toList()
+        val list = synchronized(positionsLock) {
+            openPositionsMap.values.toList()
+        }
         _openPositions.value = list
         val floating = list.sumOf { it.floatingPnl }
         _account.update { acc ->
@@ -573,8 +596,9 @@ class DerivWebSocketClient(
         val list = ArrayList<ClosedTrade>(txArray.length())
         for (i in 0 until txArray.length()) {
             val t = txArray.optJSONObject(i) ?: continue
-            val buy = t.optDouble("buy_price", 0.0)
-            val sell = t.optDouble("sell_price", 0.0)
+            val buy = t.optDouble("buy_price", 0.0).takeIf { it.isFinite() } ?: 0.0
+            val sell = t.optDouble("sell_price", 0.0).takeIf { it.isFinite() } ?: 0.0
+            val entrySpot = t.optDouble("entry_spot").takeIf { it.isFinite() && it > 0.0 }
             val pnl = sell - buy
             val shortcode = t.optString("shortcode", "")
             val symbol = t.optString("underlying_symbol").ifBlank {
@@ -591,16 +615,16 @@ class DerivWebSocketClient(
                     profitLoss = pnl,
                     purchaseEpochSec = t.optLong("purchase_time"),
                     sellEpochSec = t.optLong("sell_time"),
-                    shortcode = shortcode
+                    shortcode = shortcode,
+                    entrySpot = entrySpot
                 )
             )
         }
         _closedTrades.value = list
 
-        // Recompute Today's real Daily P/L from real calendar date
-        val todayKey = SimpleDateFormat("yyyy-MM-dd", Locale.US).format(Date())
+        val todayKey = DateFormatters.formatDayKey(System.currentTimeMillis())
         val todayRealized = list.filter { trade ->
-            SimpleDateFormat("yyyy-MM-dd", Locale.US).format(Date(trade.sellEpochSec * 1000L)) == todayKey
+            DateFormatters.formatDayKey(trade.sellEpochSec * 1000L) == todayKey
         }.sumOf { it.profitLoss }
 
         _account.update { acc ->
@@ -620,7 +644,6 @@ class DerivWebSocketClient(
             while (isActive) {
                 delay(25_000L)
                 sendJson(JSONObject().put("ping", 1))
-                // Update quote staleness age tick
                 _quote.update { q ->
                     q.quoteEpochMs?.let { ts ->
                         q.copy(quoteAgeSec = maxOf(0L, (System.currentTimeMillis() - ts) / 1000L))

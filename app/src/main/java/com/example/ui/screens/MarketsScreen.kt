@@ -83,7 +83,7 @@ fun MarketsScreen(
                         )
                         Text(
                             text = if (isConnected && quote.quoteEpochMs != null) {
-                                val t = SimpleDateFormat("HH:mm:ss", Locale.US).format(Date(quote.quoteEpochMs))
+                                val t = com.example.util.DateFormatters.formatTimeOnly(quote.quoteEpochMs)
                                 "Last tick $t (${quote.quoteAgeSec ?: 0}s ago)"
                             } else {
                                 "DISCONNECTED • No live quote stream"

@@ -203,7 +203,7 @@ fun RiskScreen(
                 StatusPillBadge(
                     text = "ACTIVE STATE: ${state.executionMode.label}",
                     accentColor = when (state.executionMode) {
-                        ExecutionMode.DERIV_DEMO_EXECUTION -> AegisEmerald
+                        ExecutionMode.DERIV_DEMO_EXECUTION, ExecutionMode.MT5_AUTO_EXECUTION -> AegisEmerald
                         ExecutionMode.LIVE_DISABLED -> AegisCrimson
                         ExecutionMode.PAPER_MODE -> AegisCyan
                     }

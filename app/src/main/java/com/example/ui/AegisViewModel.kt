@@ -19,18 +19,16 @@ import com.example.domain.model.MarketQuote
 import com.example.domain.model.OpenPosition
 import com.example.domain.model.RiskConfig
 import com.example.domain.model.RiskStatus
+import com.example.domain.model.ScannedSignal
 import com.example.security.StoredConnectionConfig
-import kotlinx.coroutines.delay
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.SharingStarted
 import kotlinx.coroutines.flow.StateFlow
 import kotlinx.coroutines.flow.combine
 import kotlinx.coroutines.flow.stateIn
-import kotlinx.coroutines.isActive
 import kotlinx.coroutines.launch
 
 data class AegisUiState(
-    val currentEpochMs: Long = System.currentTimeMillis(),
     val config: StoredConnectionConfig = StoredConnectionConfig(),
     val account: AccountTelemetry = AccountTelemetry(),
     val executionMode: ExecutionMode = ExecutionMode.PAPER_MODE,
@@ -41,6 +39,7 @@ data class AegisUiState(
     val riskStatus: RiskStatus = RiskStatus(),
     val openPositions: List<OpenPosition> = emptyList(),
     val closedTrades: List<ClosedTrade> = emptyList(),
+    val scannedSignals: List<ScannedSignal> = emptyList(),
     val analytics: AnalyticsSummary = AnalyticsSummary(),
     val trailing7Days: List<DailyPerformanceBucket> = emptyList(),
     val selectedDayKey: String? = null,
@@ -55,19 +54,9 @@ class AegisViewModel(application: Application) : AndroidViewModel(application) {
 
     private val repository = AegisRepository(application)
 
-    private val _clockMs = MutableStateFlow(System.currentTimeMillis())
     private val _selectedDayKey = MutableStateFlow<String?>(null)
     private val _selectedTimeframe = MutableStateFlow("M1")
     private val _searchQuery = MutableStateFlow("")
-
-    init {
-        viewModelScope.launch {
-            while (isActive) {
-                _clockMs.value = System.currentTimeMillis()
-                delay(1000L)
-            }
-        }
-    }
 
     private val coreMarketFlow = combine(
         repository.storedConfig,
@@ -99,23 +88,23 @@ class AegisViewModel(application: Application) : AndroidViewModel(application) {
     }
 
     private val metaFlow = combine(
-        _clockMs,
         _selectedDayKey,
         _selectedTimeframe,
         _searchQuery,
         repository.journalEntries,
         repository.backtestReport,
-        repository.aiState
+        repository.aiState,
+        repository.scannedSignals
     ) { arr ->
         @Suppress("UNCHECKED_CAST")
         MetaBundle(
-            clockMs = arr[0] as Long,
-            selectedDayKey = arr[1] as String?,
-            selectedTimeframe = arr[2] as String,
-            searchQuery = arr[3] as String,
-            journalEntries = arr[4] as List<JournalEntry>,
-            backtestReport = arr[5] as BacktestReport?,
-            aiState = arr[6] as AiInsightState
+            selectedDayKey = arr[0] as String?,
+            selectedTimeframe = arr[1] as String,
+            searchQuery = arr[2] as String,
+            journalEntries = arr[3] as List<JournalEntry>,
+            backtestReport = arr[4] as BacktestReport?,
+            aiState = arr[5] as AiInsightState,
+            scannedSignals = arr[6] as List<ScannedSignal>
         )
     }
 
@@ -126,7 +115,6 @@ class AegisViewModel(application: Application) : AndroidViewModel(application) {
     ) { core, quant, meta ->
         val defaultToday = quant.trailing7Days.lastOrNull()?.dayKey
         AegisUiState(
-            currentEpochMs = meta.clockMs,
             config = core.cfg,
             account = core.acc,
             executionMode = repository.resolveExecutionMode(core.acc, core.cfg),
@@ -137,6 +125,7 @@ class AegisViewModel(application: Application) : AndroidViewModel(application) {
             riskStatus = quant.riskStatus,
             openPositions = core.positions,
             closedTrades = core.trades,
+            scannedSignals = meta.scannedSignals,
             analytics = quant.analytics,
             trailing7Days = quant.trailing7Days,
             selectedDayKey = meta.selectedDayKey ?: defaultToday,
@@ -158,6 +147,56 @@ class AegisViewModel(application: Application) : AndroidViewModel(application) {
         viewModelScope.launch {
             repository.connectBridge(baseUrl, authToken)
         }
+    }
+
+    fun connectMt5(
+        login: String,
+        password: String,
+        broker: String,
+        server: String,
+        symbol: String,
+        lotSize: Double,
+        bridgeBaseUrl: String,
+        bridgeAuthToken: String
+    ) {
+        viewModelScope.launch {
+            repository.connectMt5(
+                login = login,
+                password = password,
+                broker = broker,
+                server = server,
+                symbol = symbol,
+                lotSize = lotSize,
+                bridgeBaseUrl = bridgeBaseUrl,
+                bridgeAuthToken = bridgeAuthToken
+            )
+        }
+    }
+
+    fun updateAutomationSettings(
+        autoExecuteEnabled: Boolean? = null,
+        allowLiveMt5AutoExecute: Boolean? = null,
+        chartScannerEnabled: Boolean? = null,
+        autoShareSignalsEnabled: Boolean? = null,
+        signalWebhookUrl: String? = null
+    ) {
+        viewModelScope.launch {
+            repository.updateAutomationSettings(
+                autoExecuteEnabled = autoExecuteEnabled,
+                allowLiveMt5AutoExecute = allowLiveMt5AutoExecute,
+                chartScannerEnabled = chartScannerEnabled,
+                autoShareSignalsEnabled = autoShareSignalsEnabled,
+                signalWebhookUrl = signalWebhookUrl
+            )
+        }
+    }
+
+    fun scanChartNow(timeframe: String = uiState.value.selectedChartTimeframe): ScannedSignal? {
+        return repository.scanChartNow(timeframe)
+    }
+
+    fun formatSignalShareText(signal: ScannedSignal): String {
+        return repository.formatSignalShareText(signal)
     }
 
     fun disconnectAccount() {
@@ -265,12 +304,12 @@ class AegisViewModel(application: Application) : AndroidViewModel(application) {
     )
 
     private data class MetaBundle(
-        val clockMs: Long,
         val selectedDayKey: String?,
         val selectedTimeframe: String,
         val searchQuery: String,
         val journalEntries: List<JournalEntry>,
         val backtestReport: BacktestReport?,
-        val aiState: AiInsightState
+        val aiState: AiInsightState,
+        val scannedSignals: List<ScannedSignal>
     )
 }

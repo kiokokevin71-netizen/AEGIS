@@ -390,7 +390,7 @@ object AgentEngine {
         if (newEntriesStopped) {
             vetoReasons.add("New entries paused by operator")
         }
-        if (!account.isVirtual && executionMode != ExecutionMode.PAPER_MODE) {
+        if (!account.isVirtual && executionMode == ExecutionMode.LIVE_DISABLED) {
             breaches++
             vetoReasons.add("LIVE account execution HARD BLOCKED")
         }

@@ -15,6 +15,7 @@ enum class ConnectionStatus {
 enum class ExecutionMode(val label: String) {
     PAPER_MODE("PAPER MODE"),
     DERIV_DEMO_EXECUTION("DERIV DEMO ARMED"),
+    MT5_AUTO_EXECUTION("MT5 AUTO-EXEC"),
     LIVE_DISABLED("LIVE HARD DISABLED")
 }
 
@@ -184,7 +185,8 @@ data class ClosedTrade(
     val profitLoss: Double,
     val purchaseEpochSec: Long,
     val sellEpochSec: Long,
-    val shortcode: String
+    val shortcode: String,
+    val entrySpot: Double? = null
 )
 
 data class DailyPerformanceBucket(
@@ -290,3 +292,21 @@ sealed interface AiInsightState {
     data class Success(val text: String, val generatedAtMs: Long) : AiInsightState
     data class Error(val message: String) : AiInsightState
 }
+
+data class ScannedSignal(
+    val id: String,
+    val symbol: String,
+    val timeframe: String,
+    val direction: SignalDirection,
+    val confidence: Double,
+    val entryPrice: Double,
+    val stopLoss: Double?,
+    val takeProfit: Double?,
+    val regime: MarketRegime,
+    val sourceBroker: String,
+    val winningAgent: String,
+    val rationale: String,
+    val candleEpochSec: Long,
+    val createdAtMs: Long,
+    val executionStatus: String
+)

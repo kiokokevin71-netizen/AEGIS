@@ -11,7 +11,7 @@ import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.height
 import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.lazy.LazyColumn
-import androidx.compose.foundation.lazy.items
+import androidx.compose.foundation.lazy.itemsIndexed
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.material3.MaterialTheme
 import androidx.compose.material3.OutlinedButton
@@ -34,8 +34,7 @@ import com.example.ui.theme.AegisEmerald
 import com.example.ui.theme.AegisTextMuted
 import com.example.ui.theme.AegisTextPrimary
 import com.example.ui.theme.AegisTextSecondary
-import java.text.SimpleDateFormat
-import java.util.Date
+import com.example.util.DateFormatters
 import java.util.Locale
 import kotlin.math.abs
 
@@ -101,7 +100,10 @@ fun PortfolioScreen(
                 }
             }
         } else {
-            items(state.openPositions, key = { it.contractId }) { pos ->
+            itemsIndexed(
+                items = state.openPositions,
+                key = { idx, pos -> "${idx}_${pos.contractId}" }
+            ) { _, pos ->
                 OpenPositionCard(
                     pos = pos,
                     canCloseDemo = state.account.isVirtual,
@@ -178,7 +180,10 @@ fun PortfolioScreen(
                 }
             }
         } else {
-            items(state.closedTrades, key = { it.transactionId.ifBlank { it.contractId } }) { trade ->
+            itemsIndexed(
+                items = state.closedTrades,
+                key = { idx, t -> "${idx}_${t.transactionId}_${t.contractId}_${t.sellEpochSec}" }
+            ) { _, trade ->
                 ClosedTradeCard(trade = trade)
             }
         }
@@ -192,7 +197,7 @@ private fun OpenPositionCard(
     onClose: () -> Unit
 ) {
     val isPositive = pos.floatingPnl >= 0
-    val dateStr = SimpleDateFormat("MMM dd HH:mm:ss", Locale.US).format(Date(pos.openEpochSec * 1000L))
+    val dateStr = DateFormatters.formatShortDateTime(pos.openEpochSec * 1000L)
     AegisGlassCard(modifier = Modifier.testTag("open_pos_${pos.contractId}")) {
         Row(
             modifier = Modifier.fillMaxWidth(),
@@ -239,8 +244,7 @@ private fun OpenPositionCard(
 
 @Composable
 private fun ClosedTradeCard(trade: ClosedTrade) {
-    val dateStr = SimpleDateFormat("MMM dd, yyyy • HH:mm:ss", Locale.US)
-        .format(Date(trade.sellEpochSec * 1000L))
+    val dateStr = DateFormatters.formatClosedTrade(trade.sellEpochSec * 1000L)
     val positive = trade.profitLoss >= 0
     AegisGlassCard {
         Row(

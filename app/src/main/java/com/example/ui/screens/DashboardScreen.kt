@@ -15,6 +15,7 @@ import androidx.compose.foundation.layout.Spacer
 import androidx.compose.foundation.layout.fillMaxSize
 import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.height
+import androidx.compose.foundation.layout.heightIn
 import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.size
 import androidx.compose.foundation.layout.width
@@ -58,6 +59,7 @@ import com.example.ui.components.MiniBarsCanvas
 import com.example.ui.components.MiniSparklineCanvas
 import com.example.ui.components.PipelineStagesRow
 import com.example.ui.components.StatusPillBadge
+import com.example.util.LiveClockText
 import com.example.ui.theme.AegisBackground
 import com.example.ui.theme.AegisBorderGlow
 import com.example.ui.theme.AegisBorderSubtle
@@ -89,8 +91,6 @@ fun DashboardScreen(
 ) {
     val isConnected = state.account.connectionStatus == ConnectionStatus.CONNECTED
     val isConnecting = state.account.connectionStatus == ConnectionStatus.CONNECTING
-    val liveClockText = SimpleDateFormat("EEE, MMM dd, yyyy • HH:mm:ss", Locale.US)
-        .format(Date(state.currentEpochMs))
 
     BoxWithConstraints(modifier = modifier.fillMaxSize()) {
         val isWide = maxWidth >= 840.dp
@@ -213,7 +213,6 @@ fun DashboardScreen(
                     ) {
                         HeroEquityBlock(
                             state = state,
-                            liveClockText = liveClockText,
                             isConnected = isConnected,
                             modifier = Modifier.weight(1.2f)
                         )
@@ -227,7 +226,6 @@ fun DashboardScreen(
                     Column(verticalArrangement = Arrangement.spacedBy(12.dp)) {
                         HeroEquityBlock(
                             state = state,
-                            liveClockText = liveClockText,
                             isConnected = isConnected,
                             modifier = Modifier.fillMaxWidth()
                         )
@@ -343,7 +341,6 @@ fun DashboardScreen(
 @Composable
 private fun HeroEquityBlock(
     state: AegisUiState,
-    liveClockText: String,
     isConnected: Boolean,
     modifier: Modifier = Modifier
 ) {
@@ -377,8 +374,7 @@ private fun HeroEquityBlock(
             }
         }
 
-        Text(
-            text = liveClockText,
+        LiveClockText(
             style = MaterialTheme.typography.labelSmall,
             color = AegisTextMuted
         )
@@ -774,7 +770,7 @@ private fun AgentDecisionCard(
             color = AegisTextSecondary,
             maxLines = 2,
             overflow = TextOverflow.Ellipsis,
-            modifier = Modifier.height(32.dp)
+            modifier = Modifier.heightIn(min = 32.dp)
         )
         Spacer(modifier = Modifier.height(10.dp))
         Row(

@@ -33,6 +33,7 @@ import androidx.compose.material.icons.outlined.AccountBalanceWallet
 import androidx.compose.material.icons.outlined.CandlestickChart
 import androidx.compose.material.icons.outlined.Dashboard
 import androidx.compose.material.icons.outlined.ListAlt
+import androidx.compose.material.icons.outlined.Settings
 import androidx.compose.material.icons.outlined.Shield
 import androidx.compose.material.icons.outlined.Speed
 import androidx.compose.material3.Icon
@@ -74,6 +75,7 @@ import com.example.ui.screens.LogsScreen
 import com.example.ui.screens.MarketsScreen
 import com.example.ui.screens.PortfolioScreen
 import com.example.ui.screens.RiskScreen
+import com.example.ui.screens.SettingsScreen
 import com.example.ui.screens.TradingDashboard
 import com.example.ui.theme.AegisBackground
 import com.example.ui.theme.AegisBorderGlow
@@ -93,15 +95,17 @@ import com.example.ui.theme.AegisTextSecondary
 private enum class AegisDestination(
     val route: String,
     val label: String,
+    val compactLabel: String,
     val selectedIcon: ImageVector,
     val unselectedIcon: ImageVector
 ) {
-    DASHBOARD("dashboard", "Dashboard", Icons.Filled.Dashboard, Icons.Outlined.Dashboard),
-    TRADING_DASHBOARD("trading_dashboard", "Trading", Icons.Filled.Speed, Icons.Outlined.Speed),
-    MARKETS("markets", "Markets", Icons.Filled.CandlestickChart, Icons.Outlined.CandlestickChart),
-    RISK("risk", "Risk", Icons.Filled.Shield, Icons.Outlined.Shield),
-    PORTFOLIO("portfolio", "Portfolio", Icons.Filled.AccountBalanceWallet, Icons.Outlined.AccountBalanceWallet),
-    LOGS("logs", "Logs", Icons.Filled.ListAlt, Icons.Outlined.ListAlt)
+    DASHBOARD("dashboard", "Dashboard", "Dash", Icons.Filled.Dashboard, Icons.Outlined.Dashboard),
+    TRADING_DASHBOARD("trading_dashboard", "Trading", "Trading", Icons.Filled.Speed, Icons.Outlined.Speed),
+    MARKETS("markets", "Markets", "Markets", Icons.Filled.CandlestickChart, Icons.Outlined.CandlestickChart),
+    RISK("risk", "Risk", "Risk", Icons.Filled.Shield, Icons.Outlined.Shield),
+    PORTFOLIO("portfolio", "Portfolio", "Trades", Icons.Filled.AccountBalanceWallet, Icons.Outlined.AccountBalanceWallet),
+    LOGS("logs", "Logs", "Logs", Icons.Filled.ListAlt, Icons.Outlined.ListAlt),
+    SETTINGS("settings", "Settings", "Settings", Icons.Filled.Settings, Icons.Outlined.Settings)
 }
 
 @Composable
@@ -174,7 +178,8 @@ fun AegisApp(viewModel: AegisViewModel) {
                             AegisDestination.MARKETS,
                             AegisDestination.RISK,
                             AegisDestination.PORTFOLIO,
-                            AegisDestination.LOGS
+                            AegisDestination.LOGS,
+                            AegisDestination.SETTINGS
                         )
                         barDestinations.forEach { dest ->
                             val selected = currentRoute == dest.route
@@ -189,9 +194,11 @@ fun AegisApp(viewModel: AegisViewModel) {
                                 },
                                 label = {
                                     Text(
-                                        text = dest.label,
+                                        text = dest.compactLabel,
                                         style = MaterialTheme.typography.labelSmall,
-                                        maxLines = 1
+                                        maxLines = 1,
+                                        softWrap = false,
+                                        overflow = TextOverflow.Ellipsis
                                     )
                                 },
                                 colors = NavigationBarItemDefaults.colors(
@@ -248,12 +255,12 @@ fun AegisApp(viewModel: AegisViewModel) {
                         }
                         Spacer(modifier = Modifier.weight(1f))
                         IconButton(
-                            onClick = { showConnectSheet = true },
+                            onClick = { navigateTo(AegisDestination.SETTINGS.route) },
                             modifier = Modifier.padding(bottom = 16.dp)
                         ) {
                             Icon(
                                 imageVector = Icons.Default.Settings,
-                                contentDescription = "Account Connection",
+                                contentDescription = "MT5 & Automation Settings",
                                 tint = AegisTextSecondary
                             )
                         }
@@ -317,6 +324,36 @@ fun AegisApp(viewModel: AegisViewModel) {
                             state = state,
                             onRunBacktest = { viewModel.runWalkForwardBacktest(it) },
                             onClearJournal = { viewModel.clearJournal() }
+                        )
+                    }
+                    composable(AegisDestination.SETTINGS.route) {
+                        SettingsScreen(
+                            state = state,
+                            onConnectMt5 = { login, password, broker, server, symbol, lotSize, bridgeUrl, bridgeToken ->
+                                viewModel.connectMt5(
+                                    login = login,
+                                    password = password,
+                                    broker = broker,
+                                    server = server,
+                                    symbol = symbol,
+                                    lotSize = lotSize,
+                                    bridgeBaseUrl = bridgeUrl,
+                                    bridgeAuthToken = bridgeToken
+                                )
+                            },
+                            onDisconnect = { viewModel.disconnectAccount() },
+                            onOpenDerivSheet = { showConnectSheet = true },
+                            onUpdateAutomation = { autoExec, allowLive, scanner, autoShare, webhook ->
+                                viewModel.updateAutomationSettings(
+                                    autoExecuteEnabled = autoExec,
+                                    allowLiveMt5AutoExecute = allowLive,
+                                    chartScannerEnabled = scanner,
+                                    autoShareSignalsEnabled = autoShare,
+                                    signalWebhookUrl = webhook
+                                )
+                            },
+                            onScanChartNow = { tf -> viewModel.scanChartNow(tf) },
+                            onFormatSignalShareText = { sig -> viewModel.formatSignalShareText(sig) }
                         )
                     }
                 }
@@ -405,11 +442,12 @@ private fun AegisTopHeader(
             horizontalArrangement = Arrangement.spacedBy(6.dp)
         ) {
             StatusPillBadge(
-                text = "TradingDashboard",
+                text = "Trading",
                 accentColor = if (isOnTradingDashboard) AegisCyan else AegisTextSecondary,
                 showDot = false,
                 modifier = Modifier
                     .clickable(onClick = onToggleTradingDashboard)
+                    .padding(vertical = 4.dp)
                     .testTag("header_trading_dashboard_button")
             )
             StatusPillBadge(
@@ -422,6 +460,7 @@ private fun AegisTopHeader(
                 accentColor = statusColor,
                 modifier = Modifier
                     .clickable(onClick = onOpenConnect)
+                    .padding(vertical = 4.dp)
                     .testTag("header_status_pill")
             )
         }

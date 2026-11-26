@@ -32,6 +32,17 @@ data class StoredConnectionConfig(
     val derivApiToken: String = "",
     val bridgeBaseUrl: String = "",
     val bridgeAuthToken: String = "",
+    val mt5Login: String = "",
+    val mt5Password: String = "",
+    val mt5Broker: String = "Deriv (SVG) LLC",
+    val mt5Server: String = "Deriv-Demo",
+    val mt5Symbol: String = "XAUUSD",
+    val mt5LotSize: Double = 0.01,
+    val autoExecuteEnabled: Boolean = false,
+    val allowLiveMt5AutoExecute: Boolean = false,
+    val chartScannerEnabled: Boolean = true,
+    val autoShareSignalsEnabled: Boolean = false,
+    val signalWebhookUrl: String = "",
     val paperMode: Boolean = true,
     val demoArmed: Boolean = false,
     val agentsPaused: Boolean = false,
@@ -53,6 +64,17 @@ class TokenCryptoStore(private val context: Context) {
         private val KEY_DERIV_TOKEN_ENC = stringPreferencesKey("deriv_token_enc")
         private val KEY_BRIDGE_URL = stringPreferencesKey("bridge_url")
         private val KEY_BRIDGE_TOKEN_ENC = stringPreferencesKey("bridge_token_enc")
+        private val KEY_MT5_LOGIN = stringPreferencesKey("mt5_login")
+        private val KEY_MT5_PASSWORD_ENC = stringPreferencesKey("mt5_password_enc")
+        private val KEY_MT5_BROKER = stringPreferencesKey("mt5_broker")
+        private val KEY_MT5_SERVER = stringPreferencesKey("mt5_server")
+        private val KEY_MT5_SYMBOL = stringPreferencesKey("mt5_symbol")
+        private val KEY_MT5_LOT_SIZE = doublePreferencesKey("mt5_lot_size")
+        private val KEY_AUTO_EXECUTE = booleanPreferencesKey("auto_execute_enabled")
+        private val KEY_ALLOW_LIVE_MT5 = booleanPreferencesKey("allow_live_mt5_auto_execute")
+        private val KEY_CHART_SCANNER = booleanPreferencesKey("chart_scanner_enabled")
+        private val KEY_AUTO_SHARE_SIGNALS = booleanPreferencesKey("auto_share_signals_enabled")
+        private val KEY_SIGNAL_WEBHOOK_URL = stringPreferencesKey("signal_webhook_url")
         private val KEY_PAPER_MODE = booleanPreferencesKey("paper_mode")
         private val KEY_DEMO_ARMED = booleanPreferencesKey("demo_armed")
         private val KEY_AGENTS_PAUSED = booleanPreferencesKey("agents_paused")
@@ -79,6 +101,17 @@ class TokenCryptoStore(private val context: Context) {
             derivApiToken = decryptString(prefs[KEY_DERIV_TOKEN_ENC]),
             bridgeBaseUrl = prefs[KEY_BRIDGE_URL] ?: "",
             bridgeAuthToken = decryptString(prefs[KEY_BRIDGE_TOKEN_ENC]),
+            mt5Login = prefs[KEY_MT5_LOGIN] ?: "",
+            mt5Password = decryptString(prefs[KEY_MT5_PASSWORD_ENC]),
+            mt5Broker = prefs[KEY_MT5_BROKER] ?: "Deriv (SVG) LLC",
+            mt5Server = prefs[KEY_MT5_SERVER] ?: "Deriv-Demo",
+            mt5Symbol = prefs[KEY_MT5_SYMBOL] ?: "XAUUSD",
+            mt5LotSize = prefs[KEY_MT5_LOT_SIZE] ?: 0.01,
+            autoExecuteEnabled = prefs[KEY_AUTO_EXECUTE] ?: false,
+            allowLiveMt5AutoExecute = prefs[KEY_ALLOW_LIVE_MT5] ?: false,
+            chartScannerEnabled = prefs[KEY_CHART_SCANNER] ?: true,
+            autoShareSignalsEnabled = prefs[KEY_AUTO_SHARE_SIGNALS] ?: false,
+            signalWebhookUrl = prefs[KEY_SIGNAL_WEBHOOK_URL] ?: "",
             paperMode = prefs[KEY_PAPER_MODE] ?: true,
             demoArmed = prefs[KEY_DEMO_ARMED] ?: false,
             agentsPaused = prefs[KEY_AGENTS_PAUSED] ?: false,
@@ -112,10 +145,52 @@ class TokenCryptoStore(private val context: Context) {
         }
     }
 
+    suspend fun saveMt5Credentials(
+        login: String,
+        password: String,
+        broker: String,
+        server: String,
+        symbol: String,
+        lotSize: Double,
+        bridgeBaseUrl: String,
+        bridgeAuthToken: String
+    ) {
+        context.aegisDataStore.edit { prefs ->
+            prefs[KEY_CONNECTION_TYPE] = ConnectionType.AEGIS_BRIDGE.name
+            prefs[KEY_MT5_LOGIN] = login.trim()
+            if (password.isNotEmpty()) {
+                prefs[KEY_MT5_PASSWORD_ENC] = encryptString(password)
+            }
+            prefs[KEY_MT5_BROKER] = broker.trim().ifBlank { "Deriv (SVG) LLC" }
+            prefs[KEY_MT5_SERVER] = server.trim().ifBlank { "Deriv-Demo" }
+            prefs[KEY_MT5_SYMBOL] = symbol.trim().ifBlank { "XAUUSD" }.uppercase()
+            prefs[KEY_MT5_LOT_SIZE] = lotSize.coerceIn(0.01, 50.0)
+            prefs[KEY_BRIDGE_URL] = bridgeBaseUrl.trim().trimEnd('/')
+            prefs[KEY_BRIDGE_TOKEN_ENC] = encryptString(bridgeAuthToken.trim())
+        }
+    }
+
+    suspend fun updateAutomationSettings(
+        autoExecuteEnabled: Boolean? = null,
+        allowLiveMt5AutoExecute: Boolean? = null,
+        chartScannerEnabled: Boolean? = null,
+        autoShareSignalsEnabled: Boolean? = null,
+        signalWebhookUrl: String? = null
+    ) {
+        context.aegisDataStore.edit { prefs ->
+            autoExecuteEnabled?.let { prefs[KEY_AUTO_EXECUTE] = it }
+            allowLiveMt5AutoExecute?.let { prefs[KEY_ALLOW_LIVE_MT5] = it }
+            chartScannerEnabled?.let { prefs[KEY_CHART_SCANNER] = it }
+            autoShareSignalsEnabled?.let { prefs[KEY_AUTO_SHARE_SIGNALS] = it }
+            signalWebhookUrl?.let { prefs[KEY_SIGNAL_WEBHOOK_URL] = it.trim() }
+        }
+    }
+
     suspend fun clearCredentials() {
         context.aegisDataStore.edit { prefs ->
             prefs.remove(KEY_DERIV_TOKEN_ENC)
             prefs.remove(KEY_BRIDGE_TOKEN_ENC)
+            prefs.remove(KEY_MT5_PASSWORD_ENC)
         }
     }
 

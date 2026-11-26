@@ -25,6 +25,7 @@ import androidx.compose.material.icons.filled.Bolt
 import androidx.compose.material.icons.filled.CandlestickChart
 import androidx.compose.material.icons.filled.Link
 import androidx.compose.material.icons.filled.Refresh
+import androidx.compose.material.icons.filled.ShowChart
 import androidx.compose.material3.Button
 import androidx.compose.material3.ButtonDefaults
 import androidx.compose.material3.HorizontalDivider
@@ -47,7 +48,9 @@ import com.example.domain.model.SignalDirection
 import com.example.domain.quant.Indicators
 import com.example.ui.AegisUiState
 import com.example.ui.components.AegisGlassCard
+import com.example.ui.components.HistoricalPnlLineChart
 import com.example.ui.components.MiniSparklineCanvas
+import com.example.ui.components.RecentExecutedTradesCard
 import com.example.ui.components.StatusPillBadge
 import com.example.ui.theme.AegisBackground
 import com.example.ui.theme.AegisBorderGlow
@@ -61,8 +64,8 @@ import com.example.ui.theme.AegisInsetPanel
 import com.example.ui.theme.AegisTextMuted
 import com.example.ui.theme.AegisTextPrimary
 import com.example.ui.theme.AegisTextSecondary
-import java.text.SimpleDateFormat
-import java.util.Date
+import com.example.util.DateFormatters
+import com.example.util.LiveClockText
 import java.util.Locale
 import kotlin.math.abs
 
@@ -78,8 +81,6 @@ fun TradingDashboard(
     BackHandler(onBack = onBack)
 
     val isConnected = state.account.connectionStatus == ConnectionStatus.CONNECTED
-    val liveDateTime = SimpleDateFormat("EEE, MMM dd, yyyy • HH:mm:ss", Locale.US)
-        .format(Date(state.currentEpochMs))
 
     val xauPositions = state.openPositions.filter { pos ->
         pos.symbol.contains("XAU", ignoreCase = true) ||
@@ -124,8 +125,7 @@ fun TradingDashboard(
                             color = AegisTextPrimary,
                             modifier = Modifier.testTag("trading_dashboard_title")
                         )
-                        Text(
-                            text = liveDateTime,
+                        LiveClockText(
                             style = MaterialTheme.typography.labelSmall,
                             color = AegisTextMuted
                         )
@@ -156,7 +156,26 @@ fun TradingDashboard(
             )
         }
 
-        // Card 2: Active XAUUSD Positions
+        // Card 2: Historical Profit & Loss Line Graph
+        item {
+            HistoricalPnlLineCard(
+                state = state,
+                isConnected = isConnected
+            )
+        }
+
+        // Card 3: Last 10 Executed Trades (Scrollable)
+        item {
+            RecentExecutedTradesCard(
+                openPositions = state.openPositions,
+                closedTrades = state.closedTrades,
+                isConnected = isConnected,
+                currency = state.account.currency,
+                loginId = state.account.loginId
+            )
+        }
+
+        // Card 4: Active XAUUSD Positions
         item {
             ActiveXauUsdPositionsCard(
                 positions = xauPositions,
@@ -168,13 +187,81 @@ fun TradingDashboard(
             )
         }
 
-        // Card 3: Latest Market Volatility Metrics
+        // Card 5: Latest Market Volatility Metrics
         item {
             MarketVolatilityMetricsCard(
                 state = state,
                 isConnected = isConnected
             )
         }
+    }
+}
+
+@Composable
+private fun HistoricalPnlLineCard(
+    state: AegisUiState,
+    isConnected: Boolean
+) {
+    val netPnl = state.closedTrades.sumOf { it.profitLoss }
+    val sign = if (netPnl >= 0) "+" else "-"
+    AegisGlassCard(
+        modifier = Modifier
+            .fillMaxWidth()
+            .testTag("historical_pnl_card")
+    ) {
+        Row(
+            modifier = Modifier.fillMaxWidth(),
+            horizontalArrangement = Arrangement.SpaceBetween,
+            verticalAlignment = Alignment.CenterVertically
+        ) {
+            Row(
+                verticalAlignment = Alignment.CenterVertically,
+                horizontalArrangement = Arrangement.spacedBy(8.dp)
+            ) {
+                Icon(
+                    imageVector = Icons.Default.ShowChart,
+                    contentDescription = null,
+                    tint = AegisCyan,
+                    modifier = Modifier.size(20.dp)
+                )
+                Column {
+                    Text(
+                        text = "Historical Profit & Loss",
+                        style = MaterialTheme.typography.titleMedium,
+                        color = AegisTextPrimary
+                    )
+                    Text(
+                        text = "Cumulative Deriv profit_table curve (${state.closedTrades.size} deals)",
+                        style = MaterialTheme.typography.labelSmall,
+                        color = AegisTextMuted
+                    )
+                }
+            }
+
+            StatusPillBadge(
+                text = if (isConnected && state.closedTrades.isNotEmpty()) {
+                    "$sign$${String.format(Locale.US, "%.2f", abs(netPnl))}"
+                } else {
+                    "NO DATA"
+                },
+                accentColor = if (!isConnected || state.closedTrades.isEmpty()) {
+                    AegisTextMuted
+                } else if (netPnl >= 0) {
+                    AegisEmerald
+                } else {
+                    AegisCrimson
+                }
+            )
+        }
+
+        Spacer(modifier = Modifier.height(12.dp))
+
+        HistoricalPnlLineChart(
+            trades = state.closedTrades,
+            isConnected = isConnected,
+            currency = state.account.currency,
+            modifier = Modifier.fillMaxWidth()
+        )
     }
 }
 
@@ -186,7 +273,7 @@ private fun RealTimeBalanceCard(
 ) {
     val acc = state.account
     val lastSyncStr = acc.lastSyncedEpochMs?.let {
-        SimpleDateFormat("MMM dd, HH:mm:ss", Locale.US).format(Date(it))
+        DateFormatters.formatShortDateTime(it)
     } ?: "--"
 
     AegisGlassCard(
@@ -425,8 +512,7 @@ private fun PositionRowItem(
 ) {
     val isBull = pos.direction == SignalDirection.BUY
     val isProfit = pos.floatingPnl >= 0
-    val openTimeStr = SimpleDateFormat("MMM dd HH:mm:ss", Locale.US)
-        .format(Date(pos.openEpochSec * 1000L))
+    val openTimeStr = DateFormatters.formatShortDateTime(pos.openEpochSec * 1000L)
 
     Column(
         modifier = Modifier

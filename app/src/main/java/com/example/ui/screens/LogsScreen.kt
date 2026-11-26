@@ -239,7 +239,7 @@ fun LogsScreen(
             }
         } else {
             items(filteredEntries, key = { it.id }) { entry ->
-                val timeStr = SimpleDateFormat("MMM dd, HH:mm:ss", Locale.US).format(Date(entry.timestampMs))
+                val timeStr = com.example.util.DateFormatters.formatShortDateTime(entry.timestampMs)
                 val sevColor = when (entry.severity) {
                     JournalSeverity.SUCCESS -> AegisEmerald
                     JournalSeverity.WARNING -> AegisGold

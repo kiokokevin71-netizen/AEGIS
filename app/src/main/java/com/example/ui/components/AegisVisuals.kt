@@ -8,6 +8,8 @@ import androidx.compose.foundation.Canvas
 import androidx.compose.foundation.background
 import androidx.compose.foundation.border
 import androidx.compose.foundation.clickable
+import androidx.compose.foundation.gestures.detectHorizontalDragGestures
+import androidx.compose.foundation.gestures.detectTapGestures
 import androidx.compose.foundation.horizontalScroll
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
@@ -30,6 +32,9 @@ import androidx.compose.material3.Surface
 import androidx.compose.material3.Text
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.getValue
+import androidx.compose.runtime.mutableStateOf
+import androidx.compose.runtime.remember
+import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
@@ -41,12 +46,15 @@ import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.graphics.Path
 import androidx.compose.ui.graphics.PathEffect
 import androidx.compose.ui.graphics.StrokeCap
+import androidx.compose.ui.graphics.StrokeJoin
 import androidx.compose.ui.graphics.drawscope.Stroke
+import androidx.compose.ui.input.pointer.pointerInput
 import androidx.compose.ui.platform.testTag
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
+import com.example.domain.model.ClosedTrade
 import com.example.domain.model.DailyPerformanceBucket
 import com.example.domain.model.OhlcCandle
 import com.example.domain.quant.Indicators
@@ -58,6 +66,7 @@ import com.example.ui.theme.AegisDeepBlue
 import com.example.ui.theme.AegisEmerald
 import com.example.ui.theme.AegisGold
 import com.example.ui.theme.AegisIceBlue
+import com.example.util.DateFormatters
 import com.example.ui.theme.AegisInsetPanel
 import com.example.ui.theme.AegisPanel
 import com.example.ui.theme.AegisPanelElevated
@@ -188,8 +197,9 @@ fun MiniSparklineCanvas(
     lineColor: Color,
     modifier: Modifier = Modifier
 ) {
+    val clean = androidx.compose.runtime.remember(values) { values.filter { it.isFinite() } }
     Canvas(modifier = modifier) {
-        if (values.size < 2) {
+        if (clean.size < 2 || size.width <= 0f || size.height <= 0f) {
             drawLine(
                 color = AegisBorderSubtle,
                 start = Offset(0f, size.height * 0.6f),
@@ -199,17 +209,17 @@ fun MiniSparklineCanvas(
             )
             return@Canvas
         }
-        val minVal = values.minOrNull() ?: 0.0
-        val maxVal = values.maxOrNull() ?: 1.0
+        val minVal = clean.minOrNull() ?: 0.0
+        val maxVal = clean.maxOrNull() ?: 1.0
         val range = max(maxVal - minVal, 1e-6)
-        val stepX = size.width / (values.size - 1).coerceAtLeast(1)
+        val stepX = size.width / (clean.size - 1).coerceAtLeast(1)
 
         val linePath = Path()
         val fillPath = Path()
 
-        values.forEachIndexed { idx, v ->
+        clean.forEachIndexed { idx, v ->
             val x = idx * stepX
-            val norm = ((v - minVal) / range).toFloat()
+            val norm = ((v - minVal) / range).toFloat().coerceIn(0f, 1f)
             val y = size.height - (norm * size.height * 0.8f) - size.height * 0.1f
             if (idx == 0) {
                 linePath.moveTo(x, y)
@@ -243,18 +253,20 @@ fun MiniBarsCanvas(
     barColor: Color,
     modifier: Modifier = Modifier
 ) {
+    val clean = androidx.compose.runtime.remember(values) { values.filter { it.isFinite() } }
     Canvas(modifier = modifier) {
-        val count = if (values.isEmpty()) 6 else min(values.size, 8)
+        if (size.width <= 0f || size.height <= 0f) return@Canvas
+        val count = if (clean.isEmpty()) 6 else min(clean.size, 8)
         val gap = 4.dp.toPx()
-        val barWidth = (size.width - gap * (count - 1)) / count
-        val maxVal = max(values.maxOfOrNull { abs(it) } ?: 1.0, 1e-6)
+        val barWidth = ((size.width - gap * (count - 1)) / count).coerceAtLeast(1f)
+        val maxVal = max(clean.maxOfOrNull { abs(it) } ?: 1.0, 1e-6)
 
         for (i in 0 until count) {
-            val v = if (values.isEmpty()) 0.15f else (abs(values[i]) / maxVal).toFloat().coerceIn(0.18f, 1f)
+            val v = if (clean.isEmpty()) 0.15f else (abs(clean[i]) / maxVal).toFloat().coerceIn(0.18f, 1f)
             val h = size.height * v
             val left = i * (barWidth + gap)
             val top = size.height - h
-            val activeColor = if (values.isEmpty()) AegisBorderSubtle else if (i == count - 1) barColor else barColor.copy(alpha = 0.45f)
+            val activeColor = if (clean.isEmpty()) AegisBorderSubtle else if (i == count - 1) barColor else barColor.copy(alpha = 0.45f)
             drawRoundRect(
                 color = activeColor,
                 topLeft = Offset(left, top),
@@ -521,9 +533,9 @@ fun XauUsdCandlestickChart(
     currentBid: Double?,
     modifier: Modifier = Modifier
 ) {
-    val visible = candles.takeLast(55)
-    val ema9 = Indicators.emaSeries(visible.map { it.close }, 9)
-    val ema21 = Indicators.emaSeries(visible.map { it.close }, 21)
+    val visible = androidx.compose.runtime.remember(candles) { candles.takeLast(55) }
+    val ema9 = androidx.compose.runtime.remember(visible) { Indicators.emaSeries(visible.map { it.close }, 9) }
+    val ema21 = androidx.compose.runtime.remember(visible) { Indicators.emaSeries(visible.map { it.close }, 21) }
 
     Box(modifier = modifier) {
         if (visible.isEmpty()) {
@@ -627,3 +639,306 @@ fun XauUsdCandlestickChart(
         }
     }
 }
+
+data class HistoricalPnlPoint(
+    val epochSec: Long,
+    val symbol: String,
+    val tradePnl: Double,
+    val cumulativePnl: Double,
+    val shortDateLabel: String,
+    val fullDateTimeLabel: String
+)
+
+@Composable
+fun HistoricalPnlLineChart(
+    trades: List<ClosedTrade>,
+    isConnected: Boolean,
+    currency: String,
+    modifier: Modifier = Modifier
+) {
+    val points = remember(trades) {
+        val sorted = trades.sortedBy { it.sellEpochSec }
+        var running = 0.0
+        sorted.map { t ->
+            val pnl = if (t.profitLoss.isFinite()) t.profitLoss else 0.0
+            running += pnl
+            val ms = t.sellEpochSec * 1000L
+            HistoricalPnlPoint(
+                epochSec = t.sellEpochSec,
+                symbol = t.symbol,
+                tradePnl = pnl,
+                cumulativePnl = running,
+                shortDateLabel = DateFormatters.formatShortDay(ms),
+                fullDateTimeLabel = DateFormatters.formatClosedTrade(ms)
+            )
+        }
+    }
+
+    var selectedIndex by remember(points) {
+        mutableStateOf(if (points.isNotEmpty()) points.lastIndex else null)
+    }
+
+    if (!isConnected || points.isEmpty()) {
+        Box(
+            modifier = modifier
+                .clip(RoundedCornerShape(12.dp))
+                .background(AegisInsetPanel)
+                .border(1.dp, AegisBorderSubtle, RoundedCornerShape(12.dp))
+                .padding(16.dp),
+            contentAlignment = Alignment.Center
+        ) {
+            Text(
+                text = if (!isConnected) {
+                    "DISCONNECTED • CONNECT DERIV ACCOUNT FOR HISTORICAL P/L"
+                } else {
+                    "NO CLOSED TRADES IN DERIV PROFIT TABLE"
+                },
+                style = MaterialTheme.typography.labelSmall,
+                color = AegisTextMuted
+            )
+        }
+        return
+    }
+
+    val minVal = remember(points) { min(0.0, points.minOf { it.cumulativePnl }) }
+    val maxVal = remember(points) { max(0.0, points.maxOf { it.cumulativePnl }) }
+    val span = max(maxVal - minVal, 1.0)
+    val pad = span * 0.12
+    val lowBound = minVal - pad
+    val highBound = maxVal + pad
+    val netTotal = points.last().cumulativePnl
+    val strokeColor = if (netTotal >= 0.0) AegisEmerald else AegisCrimson
+    val activeIdx = selectedIndex?.coerceIn(0, points.lastIndex) ?: points.lastIndex
+    val activePoint = points[activeIdx]
+
+    Column(modifier = modifier, verticalArrangement = Arrangement.spacedBy(8.dp)) {
+        // Recharts-style Interactive Tooltip Readout Bar
+        Row(
+            modifier = Modifier
+                .fillMaxWidth()
+                .clip(RoundedCornerShape(10.dp))
+                .background(AegisInsetPanel)
+                .border(1.dp, AegisBorderSubtle, RoundedCornerShape(10.dp))
+                .padding(horizontal = 10.dp, vertical = 7.dp),
+            horizontalArrangement = Arrangement.SpaceBetween,
+            verticalAlignment = Alignment.CenterVertically
+        ) {
+            Column(modifier = Modifier.weight(1f)) {
+                Text(
+                    text = "${activePoint.symbol} • ${activePoint.fullDateTimeLabel}",
+                    style = MaterialTheme.typography.labelSmall,
+                    color = AegisTextSecondary,
+                    maxLines = 1,
+                    overflow = TextOverflow.Ellipsis
+                )
+                val tradeSign = if (activePoint.tradePnl >= 0) "+" else "-"
+                Text(
+                    text = "Deal P/L: $tradeSign${String.format(Locale.US, "%.2f", abs(activePoint.tradePnl))} $currency",
+                    style = MaterialTheme.typography.labelSmall,
+                    color = if (activePoint.tradePnl >= 0) AegisEmerald else AegisCrimson
+                )
+            }
+            val cumSign = if (activePoint.cumulativePnl >= 0) "+" else "-"
+            Text(
+                text = "$cumSign${String.format(Locale.US, "%,.2f", abs(activePoint.cumulativePnl))} $currency",
+                style = MaterialTheme.typography.labelLarge,
+                color = if (activePoint.cumulativePnl >= 0) AegisCyan else AegisCrimson
+            )
+        }
+
+        // Cartesian Grid + Line/Area Canvas with Y-Axis Labels
+        Row(
+            modifier = Modifier
+                .fillMaxWidth()
+                .height(170.dp),
+            horizontalArrangement = Arrangement.spacedBy(8.dp)
+        ) {
+            // Y-Axis Labels
+            Column(
+                modifier = Modifier
+                    .fillMaxHeight()
+                    .width(54.dp),
+                verticalArrangement = Arrangement.SpaceBetween,
+                horizontalAlignment = Alignment.End
+            ) {
+                Text(
+                    text = String.format(Locale.US, "$%.0f", highBound),
+                    style = MaterialTheme.typography.labelSmall,
+                    color = AegisTextMuted,
+                    maxLines = 1
+                )
+                Text(
+                    text = String.format(Locale.US, "$%.0f", (highBound + lowBound) / 2.0),
+                    style = MaterialTheme.typography.labelSmall,
+                    color = AegisTextMuted,
+                    maxLines = 1
+                )
+                Text(
+                    text = String.format(Locale.US, "$%.0f", lowBound),
+                    style = MaterialTheme.typography.labelSmall,
+                    color = AegisTextMuted,
+                    maxLines = 1
+                )
+            }
+
+            // Plot Area
+            Canvas(
+                modifier = Modifier
+                    .weight(1f)
+                    .fillMaxHeight()
+                    .pointerInput(points) {
+                        detectTapGestures { offset ->
+                            if (points.size == 1) {
+                                selectedIndex = 0
+                            } else if (size.width > 0) {
+                                val ratio = (offset.x / size.width.toFloat()).coerceIn(0f, 1f)
+                                selectedIndex = kotlin.math.round(ratio * (points.lastIndex)).toInt()
+                                    .coerceIn(0, points.lastIndex)
+                            }
+                        }
+                    }
+                    .pointerInput(points) {
+                        detectHorizontalDragGestures { change, _ ->
+                            change.consume()
+                            if (points.size > 1 && size.width > 0) {
+                                val ratio = (change.position.x / size.width.toFloat()).coerceIn(0f, 1f)
+                                selectedIndex = kotlin.math.round(ratio * (points.lastIndex)).toInt()
+                                    .coerceIn(0, points.lastIndex)
+                            }
+                        }
+                    }
+            ) {
+                if (size.width <= 0f || size.height <= 0f) return@Canvas
+                val totalRange = max(highBound - lowBound, 1e-5)
+
+                fun yFor(value: Double): Float {
+                    val norm = ((value - lowBound) / totalRange).toFloat().coerceIn(0f, 1f)
+                    return size.height - (norm * size.height)
+                }
+
+                // Cartesian dashed horizontal gridlines
+                for (step in 0..4) {
+                    val gy = size.height * (step / 4f)
+                    drawLine(
+                        color = AegisBorderSubtle.copy(alpha = 0.65f),
+                        start = Offset(0f, gy),
+                        end = Offset(size.width, gy),
+                        strokeWidth = 1.dp.toPx(),
+                        pathEffect = PathEffect.dashPathEffect(floatArrayOf(6f, 6f), 0f)
+                    )
+                }
+
+                // Zero P/L reference baseline
+                if (0.0 in lowBound..highBound) {
+                    val zeroY = yFor(0.0)
+                    drawLine(
+                        color = AegisTextMuted.copy(alpha = 0.7f),
+                        start = Offset(0f, zeroY),
+                        end = Offset(size.width, zeroY),
+                        strokeWidth = 1.2.dp.toPx()
+                    )
+                }
+
+                val coords = points.mapIndexed { idx, p ->
+                    val x = if (points.size == 1) size.width / 2f else (idx.toFloat() / points.lastIndex) * size.width
+                    Offset(x, yFor(p.cumulativePnl))
+                }
+
+                if (coords.size >= 2) {
+                    val linePath = Path()
+                    val areaPath = Path()
+                    coords.forEachIndexed { idx, pt ->
+                        if (idx == 0) {
+                            linePath.moveTo(pt.x, pt.y)
+                            areaPath.moveTo(pt.x, size.height)
+                            areaPath.lineTo(pt.x, pt.y)
+                        } else {
+                            val prev = coords[idx - 1]
+                            val midX = (prev.x + pt.x) / 2f
+                            linePath.cubicTo(midX, prev.y, midX, pt.y, pt.x, pt.y)
+                            areaPath.cubicTo(midX, prev.y, midX, pt.y, pt.x, pt.y)
+                        }
+                    }
+                    areaPath.lineTo(coords.last().x, size.height)
+                    areaPath.close()
+
+                    drawPath(
+                        path = areaPath,
+                        brush = Brush.verticalGradient(
+                            listOf(strokeColor.copy(alpha = 0.34f), Color.Transparent)
+                        )
+                    )
+                    drawPath(
+                        path = linePath,
+                        color = strokeColor,
+                        style = Stroke(
+                            width = 2.5.dp.toPx(),
+                            cap = StrokeCap.Round,
+                            join = StrokeJoin.Round
+                        )
+                    )
+                }
+
+                // Data point dots when count is compact
+                if (coords.size <= 30) {
+                    coords.forEachIndexed { idx, pt ->
+                        if (idx != activeIdx) {
+                            drawCircle(
+                                color = strokeColor,
+                                radius = 3.dp.toPx(),
+                                center = pt
+                            )
+                        }
+                    }
+                }
+
+                // Active Recharts-style vertical cursor & highlighted node
+                val activeCoord = coords[activeIdx]
+                drawLine(
+                    color = AegisCyan.copy(alpha = 0.75f),
+                    start = Offset(activeCoord.x, 0f),
+                    end = Offset(activeCoord.x, size.height),
+                    strokeWidth = 1.2.dp.toPx(),
+                    pathEffect = PathEffect.dashPathEffect(floatArrayOf(5f, 5f), 0f)
+                )
+                drawCircle(
+                    color = AegisCyan.copy(alpha = 0.30f),
+                    radius = 9.dp.toPx(),
+                    center = activeCoord
+                )
+                drawCircle(
+                    color = AegisCyan,
+                    radius = 4.5.dp.toPx(),
+                    center = activeCoord
+                )
+            }
+        }
+
+        // X-Axis Real Dates
+        Row(
+            modifier = Modifier
+                .fillMaxWidth()
+                .padding(start = 62.dp),
+            horizontalArrangement = Arrangement.SpaceBetween
+        ) {
+            Text(
+                text = points.first().shortDateLabel,
+                style = MaterialTheme.typography.labelSmall,
+                color = AegisTextMuted
+            )
+            if (points.size >= 3) {
+                Text(
+                    text = points[points.size / 2].shortDateLabel,
+                    style = MaterialTheme.typography.labelSmall,
+                    color = AegisTextMuted
+                )
+            }
+            Text(
+                text = points.last().shortDateLabel,
+                style = MaterialTheme.typography.labelSmall,
+                color = AegisCyan
+            )
+        }
+    }
+}
+

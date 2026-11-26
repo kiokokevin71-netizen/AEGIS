@@ -205,7 +205,7 @@ fun ConnectAccountSheet(
                     ) {
                         Icon(Icons.Default.Link, contentDescription = null, tint = AegisCyan)
                         Text(
-                            text = "Connect to your Windows/cloud AEGIS FastAPI + MetaTrader 5 terminal bridge (/api/telemetry).",
+                            text = "Connect to your AEGIS FastAPI + MetaTrader 5 terminal bridge (/api/telemetry). For full MT5 Login ID, Password, Broker/Server, Auto-Execution, and Signal Sharing, use the Settings tab.",
                             style = MaterialTheme.typography.bodySmall,
                             color = AegisTextSecondary
                         )
