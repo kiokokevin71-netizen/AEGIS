@@ -156,7 +156,7 @@ class AegisUiSmokeTest {
     }
 
     @Test
-    fun `settings screen renders mt5 login broker inputs, auto execution switches, and scanned signals`() {
+    fun `settings screen renders windows bridge inputs, diagnostics, scan controls, and scanned signals`() {
         val sampleSignal = ScannedSignal(
             id = "sig_1",
             symbol = "XAUUSD",
@@ -167,20 +167,22 @@ class AegisUiSmokeTest {
             stopLoss = 2646.00,
             takeProfit = 2660.50,
             regime = MarketRegime.STRONG_BULLISH,
-            sourceBroker = "Deriv (SVG) LLC (Deriv-Demo)",
+            sourceBroker = "Deriv.com Limited (MT5-Discovered-Server)",
             winningAgent = "A01_MOMENTUM_AGENT",
             rationale = "2 agents aligned BUY (82%)",
             candleEpochSec = System.currentTimeMillis() / 1000L,
             createdAtMs = System.currentTimeMillis(),
-            executionStatus = "AUTO-EXECUTED #9012"
+            executionStatus = "SCAN ONLY"
         )
         val state = AegisUiState(
             account = AccountTelemetry(
                 connectionStatus = ConnectionStatus.CONNECTED,
-                brokerName = "Deriv (SVG) LLC",
-                brokerServer = "Deriv-Demo",
+                brokerName = "Deriv.com Limited",
+                brokerServer = "MT5-Discovered-Server",
                 loginId = "10482930",
                 isVirtual = true,
+                brokerVerified = true,
+                serverVerified = true,
                 balance = 10_000.0
             ),
             scannedSignals = listOf(sampleSignal)
@@ -190,10 +192,15 @@ class AegisUiSmokeTest {
             AegisTheme {
                 SettingsScreen(
                     state = state,
-                    onConnectMt5 = { _, _, _, _, _, _, _, _ -> },
+                    onTestBridgeConnection = { _, _ -> },
+                    onSaveAndConnectBridge = { _, _, _, _, _, _, _ -> },
                     onDisconnect = {},
                     onOpenDerivSheet = {},
-                    onUpdateAutomation = { _, _, _, _, _ -> },
+                    onStartScanning = {},
+                    onStopScanning = {},
+                    onAuthorizeDemoExecution = {},
+                    onDisableExecution = {},
+                    onUpdateAutomation = { _, _, _ -> },
                     onScanChartNow = { sampleSignal },
                     onFormatSignalShareText = { "SIGNAL" }
                 )
@@ -201,15 +208,23 @@ class AegisUiSmokeTest {
         }
 
         composeTestRule.onNodeWithTag("settings_title").assertIsDisplayed()
+        composeTestRule.onNodeWithTag("mt5_bridge_url_input").assertIsDisplayed()
+
+        composeTestRule.onNodeWithTag("settings_screen")
+            .performScrollToNode(hasTestTag("test_bridge_connection_button"))
+        composeTestRule.onNodeWithTag("test_bridge_connection_button").assertIsDisplayed()
+
+        composeTestRule.onNodeWithTag("settings_screen")
+            .performScrollToNode(hasTestTag("mt5_broker_input"))
         composeTestRule.onNodeWithTag("mt5_broker_input").assertIsDisplayed()
 
         composeTestRule.onNodeWithTag("settings_screen")
-            .performScrollToNode(hasTestTag("mt5_login_input"))
-        composeTestRule.onNodeWithTag("mt5_login_input").assertIsDisplayed()
+            .performScrollToNode(hasTestTag("bridge_diagnostics_card"))
+        composeTestRule.onNodeWithTag("bridge_diagnostics_card").assertIsDisplayed()
 
         composeTestRule.onNodeWithTag("settings_screen")
-            .performScrollToNode(hasTestTag("auto_execute_switch"))
-        composeTestRule.onNodeWithTag("auto_execute_switch").assertIsDisplayed()
+            .performScrollToNode(hasTestTag("authorize_demo_exec_button"))
+        composeTestRule.onNodeWithTag("authorize_demo_exec_button").assertIsDisplayed()
 
         composeTestRule.onNodeWithTag("settings_screen")
             .performScrollToNode(hasTestTag("scan_chart_now_button"))

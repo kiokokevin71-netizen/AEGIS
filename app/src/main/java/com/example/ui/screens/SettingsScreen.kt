@@ -26,16 +26,21 @@ import androidx.compose.foundation.text.KeyboardOptions
 import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.filled.AutoMode
 import androidx.compose.material.icons.filled.CandlestickChart
+import androidx.compose.material.icons.filled.CheckCircle
 import androidx.compose.material.icons.filled.Key
 import androidx.compose.material.icons.filled.Link
-import androidx.compose.material.icons.filled.Lock
+import androidx.compose.material.icons.filled.MonitorHeart
+import androidx.compose.material.icons.filled.PlayArrow
 import androidx.compose.material.icons.filled.Radar
 import androidx.compose.material.icons.filled.Share
+import androidx.compose.material.icons.filled.Shield
+import androidx.compose.material.icons.filled.Stop
 import androidx.compose.material.icons.filled.Visibility
 import androidx.compose.material.icons.filled.VisibilityOff
 import androidx.compose.material3.AlertDialog
 import androidx.compose.material3.Button
 import androidx.compose.material3.ButtonDefaults
+import androidx.compose.material3.CircularProgressIndicator
 import androidx.compose.material3.FilterChip
 import androidx.compose.material3.FilterChipDefaults
 import androidx.compose.material3.HorizontalDivider
@@ -65,8 +70,8 @@ import androidx.compose.ui.text.input.PasswordVisualTransformation
 import androidx.compose.ui.text.input.VisualTransformation
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
+import com.example.domain.model.BridgeOperatingState
 import com.example.domain.model.ConnectionStatus
-import com.example.domain.model.ExecutionMode
 import com.example.domain.model.ScannedSignal
 import com.example.domain.model.SignalDirection
 import com.example.ui.AegisUiState
@@ -88,27 +93,14 @@ import com.example.ui.theme.AegisTextSecondary
 import com.example.util.DateFormatters
 import java.util.Locale
 
-private data class BrokerPreset(
-    val brokerName: String,
-    val defaultServer: String
-)
-
-private val BROKER_PRESETS = listOf(
-    BrokerPreset("Deriv (SVG) LLC", "Deriv-Demo"),
-    BrokerPreset("Exness", "Exness-MT5Trial"),
-    BrokerPreset("IC Markets", "ICMarketsSC-Demo"),
-    BrokerPreset("XM Global", "XMGlobal-MT5"),
-    BrokerPreset("Pepperstone", "Pepperstone-Demo")
-)
-
 private val SCAN_SYMBOL_PRESETS = listOf("XAUUSD", "EURUSD", "GBPUSD", "BTCUSD")
 
 @Composable
 fun SettingsScreen(
     state: AegisUiState,
-    onConnectMt5: (
+    onTestBridgeConnection: (bridgeUrl: String, bridgeToken: String) -> Unit,
+    onSaveAndConnectBridge: (
         login: String,
-        password: String,
         broker: String,
         server: String,
         symbol: String,
@@ -118,9 +110,11 @@ fun SettingsScreen(
     ) -> Unit,
     onDisconnect: () -> Unit,
     onOpenDerivSheet: () -> Unit,
+    onStartScanning: () -> Unit,
+    onStopScanning: () -> Unit,
+    onAuthorizeDemoExecution: () -> Unit,
+    onDisableExecution: () -> Unit,
     onUpdateAutomation: (
-        autoExecuteEnabled: Boolean?,
-        allowLiveMt5AutoExecute: Boolean?,
         chartScannerEnabled: Boolean?,
         autoShareSignalsEnabled: Boolean?,
         signalWebhookUrl: String?
@@ -135,16 +129,15 @@ fun SettingsScreen(
     val isConnected = acc.connectionStatus == ConnectionStatus.CONNECTED
 
     var mt5Login by remember { mutableStateOf(cfg.mt5Login) }
-    var mt5Password by remember { mutableStateOf(cfg.mt5Password) }
-    var mt5Broker by remember { mutableStateOf(cfg.mt5Broker) }
+    var mt5Broker by remember { mutableStateOf(cfg.mt5Broker.ifBlank { "Deriv.com Limited" }) }
     var mt5Server by remember { mutableStateOf(cfg.mt5Server) }
     var mt5Symbol by remember { mutableStateOf(cfg.mt5Symbol) }
     var mt5LotText by remember { mutableStateOf(String.format(Locale.US, "%.2f", cfg.mt5LotSize)) }
     var bridgeUrl by remember { mutableStateOf(cfg.bridgeBaseUrl) }
     var bridgeToken by remember { mutableStateOf(cfg.bridgeAuthToken) }
     var webhookUrl by remember { mutableStateOf(cfg.signalWebhookUrl) }
-    var showPassword by remember { mutableStateOf(false) }
-    var showLiveExecConfirm by remember { mutableStateOf(false) }
+    var showToken by remember { mutableStateOf(false) }
+    var showDemoExecConfirm by remember { mutableStateOf(false) }
     var scanFeedback by remember { mutableStateOf<String?>(null) }
 
     LaunchedEffect(cfg.mt5Login, cfg.mt5Broker, cfg.mt5Server, cfg.bridgeBaseUrl, cfg.signalWebhookUrl) {
@@ -155,33 +148,33 @@ fun SettingsScreen(
         if (webhookUrl.isBlank() && cfg.signalWebhookUrl.isNotBlank()) webhookUrl = cfg.signalWebhookUrl
     }
 
-    if (showLiveExecConfirm) {
+    if (showDemoExecConfirm) {
         AlertDialog(
-            onDismissRequest = { showLiveExecConfirm = false },
+            onDismissRequest = { showDemoExecConfirm = false },
             containerColor = AegisPanel,
             title = {
-                Text("Enable Live MT5 Auto-Execution?", color = AegisGold)
+                Text("Authorize MT5 Demo Execution?", color = AegisGold)
             },
             text = {
                 Text(
-                    "Enabling Live MT5 execution permits AEGIS to submit automated BUY/SELL orders to a real-money MT5 account whenever Multi-Agent Consensus and Risk Governor clear an entry. Verify your lot size (${mt5LotText}) and Risk Governor limits before proceeding.",
+                    "Authorizing DEMO_ONLY execution permits the Windows Bridge to submit validated BUY/SELL demo orders on your verified ${acc.brokerName} (${acc.brokerServer}) Demo account (#${acc.loginId}). Live accounts are strictly rejected, and execution automatically disables again on restart or disconnect.",
                     color = AegisTextSecondary
                 )
             },
             confirmButton = {
                 Button(
                     onClick = {
-                        showLiveExecConfirm = false
-                        onUpdateAutomation(null, true, null, null, null)
+                        showDemoExecConfirm = false
+                        onAuthorizeDemoExecution()
                     },
-                    colors = ButtonDefaults.buttonColors(containerColor = AegisGold, contentColor = AegisBackground)
+                    colors = ButtonDefaults.buttonColors(containerColor = AegisEmerald, contentColor = AegisBackground)
                 ) {
-                    Text("ENABLE LIVE MT5")
+                    Text("AUTHORIZE DEMO EXECUTION")
                 }
             },
             dismissButton = {
-                TextButton(onClick = { showLiveExecConfirm = false }) {
-                    Text("Keep Demo Only", color = AegisTextSecondary)
+                TextButton(onClick = { showDemoExecConfirm = false }) {
+                    Text("Keep Execution Disabled", color = AegisTextSecondary)
                 }
             }
         )
@@ -196,6 +189,15 @@ fun SettingsScreen(
         unfocusedLabelColor = AegisTextSecondary
     )
 
+    val bridgeStateColor = when (acc.bridgeState) {
+        BridgeOperatingState.DEMO_EXECUTION_ENABLED -> AegisEmerald
+        BridgeOperatingState.SCANNING, BridgeOperatingState.CONNECTED -> AegisCyan
+        BridgeOperatingState.CONNECTING -> AegisGold
+        BridgeOperatingState.EXECUTION_ERROR -> AegisCrimson
+        BridgeOperatingState.EXECUTION_DISABLED -> AegisGold
+        BridgeOperatingState.DISCONNECTED -> AegisTextMuted
+    }
+
     LazyColumn(
         modifier = modifier
             .fillMaxSize()
@@ -203,30 +205,24 @@ fun SettingsScreen(
         contentPadding = PaddingValues(16.dp),
         verticalArrangement = Arrangement.spacedBy(14.dp)
     ) {
-        // Screen Header
+        // Header
         item {
-            Row(
-                modifier = Modifier.fillMaxWidth(),
-                horizontalArrangement = Arrangement.SpaceBetween,
-                verticalAlignment = Alignment.CenterVertically
-            ) {
-                Column {
-                    Text(
-                        text = "MT5 & Automation Settings",
-                        style = MaterialTheme.typography.headlineSmall,
-                        color = AegisTextPrimary,
-                        modifier = Modifier.testTag("settings_title")
-                    )
-                    Text(
-                        text = "Configure MT5 logins, broker server, auto-execution & signal sharing",
-                        style = MaterialTheme.typography.bodySmall,
-                        color = AegisTextSecondary
-                    )
-                }
+            Column {
+                Text(
+                    text = "Windows MT5 Bridge & Controls",
+                    style = MaterialTheme.typography.headlineSmall,
+                    color = AegisTextPrimary,
+                    modifier = Modifier.testTag("settings_title")
+                )
+                Text(
+                    text = "Deriv.com Limited (DEMO_ONLY) • MT5 credentials remain strictly on your Windows host",
+                    style = MaterialTheme.typography.bodySmall,
+                    color = AegisTextSecondary
+                )
             }
         }
 
-        // 1. MT5 Broker & Login Card
+        // 1. Windows MT5 Bridge Connection Card
         item {
             AegisGlassCard(
                 highlighted = true,
@@ -245,19 +241,14 @@ fun SettingsScreen(
                     ) {
                         Icon(Icons.Default.Link, contentDescription = null, tint = AegisCyan)
                         Text(
-                            text = "MT5 Account & Broker",
+                            text = "Windows Bridge & Broker",
                             style = MaterialTheme.typography.titleMedium,
                             color = AegisTextPrimary
                         )
                     }
                     StatusPillBadge(
-                        text = acc.connectionStatus.name,
-                        accentColor = when (acc.connectionStatus) {
-                            ConnectionStatus.CONNECTED -> AegisEmerald
-                            ConnectionStatus.CONNECTING -> AegisGold
-                            ConnectionStatus.ERROR -> AegisCrimson
-                            ConnectionStatus.DISCONNECTED -> AegisTextMuted
-                        }
+                        text = acc.bridgeState.label,
+                        accentColor = bridgeStateColor
                     )
                 }
 
@@ -265,7 +256,7 @@ fun SettingsScreen(
 
                 Text(
                     text = if (isConnected) {
-                        "${acc.brokerName} • ${acc.brokerServer} • #${acc.loginId} • Balance ${acc.currency} ${
+                        "${acc.brokerName} • Server: ${acc.brokerServer} • #${acc.loginId} • Balance ${acc.currency} ${
                             acc.balance?.let { String.format(Locale.US, "%,.2f", it) } ?: "--"
                         }"
                     } else {
@@ -277,30 +268,24 @@ fun SettingsScreen(
 
                 Spacer(modifier = Modifier.height(10.dp))
 
-                Text(
-                    text = "Quick-Select MT5 Broker",
-                    style = MaterialTheme.typography.labelSmall,
-                    color = AegisTextMuted
-                )
-                Spacer(modifier = Modifier.height(6.dp))
-                Row(
+                // Security reminder banner
+                Box(
                     modifier = Modifier
                         .fillMaxWidth()
-                        .horizontalScroll(rememberScrollState()),
-                    horizontalArrangement = Arrangement.spacedBy(8.dp)
+                        .clip(RoundedCornerShape(10.dp))
+                        .background(AegisInsetPanel)
+                        .border(1.dp, AegisBorderSubtle, RoundedCornerShape(10.dp))
+                        .padding(10.dp)
                 ) {
-                    BROKER_PRESETS.forEach { preset ->
-                        FilterChip(
-                            selected = mt5Broker.equals(preset.brokerName, ignoreCase = true),
-                            onClick = {
-                                mt5Broker = preset.brokerName
-                                mt5Server = preset.defaultServer
-                            },
-                            label = { Text(preset.brokerName, style = MaterialTheme.typography.labelSmall) },
-                            colors = FilterChipDefaults.filterChipColors(
-                                selectedContainerColor = AegisPanelElevated,
-                                selectedLabelColor = AegisCyan
-                            )
+                    Row(
+                        verticalAlignment = Alignment.CenterVertically,
+                        horizontalArrangement = Arrangement.spacedBy(8.dp)
+                    ) {
+                        Icon(Icons.Default.Shield, contentDescription = null, tint = AegisEmerald, modifier = Modifier.size(18.dp))
+                        Text(
+                            text = "Zero-Password Mobile Architecture: MT5 login & password stay in Windows MetaTrader 5 / .env. Android authenticates only with the Bridge Bearer Token (AES-256 Keystore encrypted).",
+                            style = MaterialTheme.typography.labelSmall,
+                            color = AegisTextSecondary
                         )
                     }
                 }
@@ -308,10 +293,168 @@ fun SettingsScreen(
                 Spacer(modifier = Modifier.height(10.dp))
 
                 OutlinedTextField(
+                    value = bridgeUrl,
+                    onValueChange = { bridgeUrl = it },
+                    label = { Text("Windows Bridge Base URL") },
+                    placeholder = { Text("https://pc.tailnet.ts.net or http://10.0.2.2:8000") },
+                    singleLine = true,
+                    colors = fieldColors,
+                    modifier = Modifier
+                        .fillMaxWidth()
+                        .testTag("mt5_bridge_url_input")
+                )
+
+                Spacer(modifier = Modifier.height(8.dp))
+
+                OutlinedTextField(
+                    value = bridgeToken,
+                    onValueChange = { bridgeToken = it },
+                    label = { Text("Bridge Bearer Token (Required)") },
+                    placeholder = { Text("Matches AEGIS_BRIDGE_TOKEN in windows_bridge/.env") },
+                    leadingIcon = { Icon(Icons.Default.Key, contentDescription = null, tint = AegisCyan) },
+                    trailingIcon = {
+                        IconButton(onClick = { showToken = !showToken }) {
+                            Icon(
+                                imageVector = if (showToken) Icons.Default.VisibilityOff else Icons.Default.Visibility,
+                                contentDescription = if (showToken) "Hide token" else "Show token",
+                                tint = AegisTextSecondary
+                            )
+                        }
+                    },
+                    visualTransformation = if (showToken) VisualTransformation.None else PasswordVisualTransformation(),
+                    singleLine = true,
+                    colors = fieldColors,
+                    modifier = Modifier
+                        .fillMaxWidth()
+                        .testTag("mt5_bridge_token_input")
+                )
+
+                Spacer(modifier = Modifier.height(12.dp))
+
+                Row(
+                    modifier = Modifier.fillMaxWidth(),
+                    horizontalArrangement = Arrangement.spacedBy(8.dp)
+                ) {
+                    OutlinedButton(
+                        onClick = { onTestBridgeConnection(bridgeUrl, bridgeToken) },
+                        enabled = !state.isTestingConnection && bridgeUrl.isNotBlank(),
+                        border = BorderStroke(1.dp, AegisBorderGlow),
+                        shape = RoundedCornerShape(10.dp),
+                        modifier = Modifier
+                            .height(48.dp)
+                            .testTag("test_bridge_connection_button")
+                    ) {
+                        if (state.isTestingConnection) {
+                            CircularProgressIndicator(modifier = Modifier.size(16.dp), strokeWidth = 2.dp, color = AegisCyan)
+                            Spacer(modifier = Modifier.width(6.dp))
+                        }
+                        Text("Test Bridge", color = AegisCyan, style = MaterialTheme.typography.labelLarge)
+                    }
+
+                    Button(
+                        onClick = {
+                            val parsedLot = mt5LotText.toDoubleOrNull()?.coerceIn(0.01, 50.0) ?: 0.01
+                            onSaveAndConnectBridge(
+                                mt5Login,
+                                mt5Broker,
+                                mt5Server,
+                                mt5Symbol,
+                                parsedLot,
+                                bridgeUrl,
+                                bridgeToken
+                            )
+                        },
+                        enabled = bridgeUrl.isNotBlank(),
+                        colors = ButtonDefaults.buttonColors(
+                            containerColor = AegisCyan,
+                            contentColor = AegisBackground
+                        ),
+                        shape = RoundedCornerShape(10.dp),
+                        modifier = Modifier
+                            .weight(1f)
+                            .height(48.dp)
+                            .testTag("mt5_connect_button")
+                    ) {
+                        Text("Connect Bridge", style = MaterialTheme.typography.titleSmall)
+                    }
+                }
+
+                if (isConnected || cfg.bridgeBaseUrl.isNotBlank()) {
+                    Spacer(modifier = Modifier.height(8.dp))
+                    OutlinedButton(
+                        onClick = onDisconnect,
+                        border = BorderStroke(1.dp, AegisCrimson.copy(alpha = 0.5f)),
+                        shape = RoundedCornerShape(10.dp),
+                        modifier = Modifier
+                            .fillMaxWidth()
+                            .height(44.dp)
+                            .testTag("mt5_disconnect_button")
+                    ) {
+                        Text("Disconnect & Clear Tokens", color = AegisCrimson)
+                    }
+                }
+
+                // Connection test diagnostic banner
+                state.connectionCheckResult?.let { check ->
+                    Spacer(modifier = Modifier.height(10.dp))
+                    val ok = check.reachable && check.authenticated && check.mt5Connected && check.brokerVerified && check.isDemo
+                    Box(
+                        modifier = Modifier
+                            .fillMaxWidth()
+                            .clip(RoundedCornerShape(10.dp))
+                            .background(AegisInsetPanel)
+                            .border(
+                                1.dp,
+                                if (ok) AegisEmerald.copy(alpha = 0.6f) else AegisGold.copy(alpha = 0.6f),
+                                RoundedCornerShape(10.dp)
+                            )
+                            .padding(10.dp)
+                            .testTag("connection_check_result_box")
+                    ) {
+                        Column(verticalArrangement = Arrangement.spacedBy(4.dp)) {
+                            Row(verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(6.dp)) {
+                                Icon(
+                                    Icons.Default.CheckCircle,
+                                    contentDescription = null,
+                                    tint = if (ok) AegisEmerald else AegisGold,
+                                    modifier = Modifier.size(16.dp)
+                                )
+                                Text(
+                                    text = "Bridge Check: ${check.state.label} (${check.operatingMode})",
+                                    style = MaterialTheme.typography.labelMedium,
+                                    color = if (ok) AegisEmerald else AegisGold
+                                )
+                            }
+                            Text(
+                                text = check.message,
+                                style = MaterialTheme.typography.bodySmall,
+                                color = AegisTextSecondary
+                            )
+                        }
+                    }
+                }
+            }
+        }
+
+        // 1b. Broker Verification & Instrument Profile
+        item {
+            AegisGlassCard(
+                modifier = Modifier
+                    .fillMaxWidth()
+                    .testTag("mt5_broker_profile_card")
+            ) {
+                Text(
+                    text = "Broker Verification & Instrument Profile",
+                    style = MaterialTheme.typography.titleMedium,
+                    color = AegisTextPrimary
+                )
+                Spacer(modifier = Modifier.height(8.dp))
+
+                OutlinedTextField(
                     value = mt5Broker,
                     onValueChange = { mt5Broker = it },
-                    label = { Text("MT5 Broker Name") },
-                    placeholder = { Text("e.g. Deriv (SVG) LLC / Exness") },
+                    label = { Text("Expected Broker Legal Entity") },
+                    placeholder = { Text("Deriv.com Limited") },
                     singleLine = true,
                     colors = fieldColors,
                     modifier = Modifier
@@ -324,8 +467,8 @@ fun SettingsScreen(
                 OutlinedTextField(
                     value = mt5Server,
                     onValueChange = { mt5Server = it },
-                    label = { Text("MT5 Broker Server") },
-                    placeholder = { Text("e.g. Deriv-Demo / Deriv-Server") },
+                    label = { Text("MT5 Server Name (Optional Verification)") },
+                    placeholder = { Text("Leave blank to read active MT5 server") },
                     singleLine = true,
                     colors = fieldColors,
                     modifier = Modifier
@@ -342,8 +485,8 @@ fun SettingsScreen(
                     OutlinedTextField(
                         value = mt5Login,
                         onValueChange = { mt5Login = it },
-                        label = { Text("MT5 Login ID") },
-                        placeholder = { Text("Account #") },
+                        label = { Text("MT5 Login # (Optional)") },
+                        placeholder = { Text("Read from MT5") },
                         keyboardOptions = KeyboardOptions(keyboardType = KeyboardType.Number),
                         singleLine = true,
                         colors = fieldColors,
@@ -366,64 +509,10 @@ fun SettingsScreen(
                     )
                 }
 
-                Spacer(modifier = Modifier.height(8.dp))
-
-                OutlinedTextField(
-                    value = mt5Password,
-                    onValueChange = { mt5Password = it },
-                    label = { Text("MT5 Account Password") },
-                    placeholder = { Text("Encrypted via Android Keystore AES-256") },
-                    leadingIcon = { Icon(Icons.Default.Lock, contentDescription = null, tint = AegisCyan) },
-                    trailingIcon = {
-                        IconButton(onClick = { showPassword = !showPassword }) {
-                            Icon(
-                                imageVector = if (showPassword) Icons.Default.VisibilityOff else Icons.Default.Visibility,
-                                contentDescription = if (showPassword) "Hide password" else "Show password",
-                                tint = AegisTextSecondary
-                            )
-                        }
-                    },
-                    visualTransformation = if (showPassword) VisualTransformation.None else PasswordVisualTransformation(),
-                    singleLine = true,
-                    colors = fieldColors,
-                    modifier = Modifier
-                        .fillMaxWidth()
-                        .testTag("mt5_password_input")
-                )
-
-                Spacer(modifier = Modifier.height(8.dp))
-
-                OutlinedTextField(
-                    value = bridgeUrl,
-                    onValueChange = { bridgeUrl = it },
-                    label = { Text("MT5 Terminal Bridge URL") },
-                    placeholder = { Text("http://192.168.1.50:8000") },
-                    singleLine = true,
-                    colors = fieldColors,
-                    modifier = Modifier
-                        .fillMaxWidth()
-                        .testTag("mt5_bridge_url_input")
-                )
-
-                Spacer(modifier = Modifier.height(8.dp))
-
-                OutlinedTextField(
-                    value = bridgeToken,
-                    onValueChange = { bridgeToken = it },
-                    label = { Text("Bridge Auth Token (Optional)") },
-                    leadingIcon = { Icon(Icons.Default.Key, contentDescription = null, tint = AegisTextMuted) },
-                    visualTransformation = if (showPassword) VisualTransformation.None else PasswordVisualTransformation(),
-                    singleLine = true,
-                    colors = fieldColors,
-                    modifier = Modifier
-                        .fillMaxWidth()
-                        .testTag("mt5_bridge_token_input")
-                )
-
                 Spacer(modifier = Modifier.height(10.dp))
 
                 Text(
-                    text = "Target MT5 Chart Symbol",
+                    text = "Primary Market Instrument",
                     style = MaterialTheme.typography.labelSmall,
                     color = AegisTextMuted
                 )
@@ -452,7 +541,7 @@ fun SettingsScreen(
                 OutlinedTextField(
                     value = mt5Symbol,
                     onValueChange = { mt5Symbol = it.uppercase(Locale.US) },
-                    label = { Text("Scan & Execute Symbol") },
+                    label = { Text("Active MT5 Symbol") },
                     placeholder = { Text("XAUUSD") },
                     leadingIcon = { Icon(Icons.Default.CandlestickChart, contentDescription = null, tint = AegisGold) },
                     singleLine = true,
@@ -462,56 +551,7 @@ fun SettingsScreen(
                         .testTag("mt5_symbol_input")
                 )
 
-                Spacer(modifier = Modifier.height(12.dp))
-
-                Row(
-                    modifier = Modifier.fillMaxWidth(),
-                    horizontalArrangement = Arrangement.spacedBy(10.dp)
-                ) {
-                    if (isConnected || cfg.mt5Login.isNotBlank() || cfg.bridgeBaseUrl.isNotBlank()) {
-                        OutlinedButton(
-                            onClick = onDisconnect,
-                            border = BorderStroke(1.dp, AegisCrimson.copy(alpha = 0.5f)),
-                            shape = RoundedCornerShape(10.dp),
-                            modifier = Modifier
-                                .height(48.dp)
-                                .testTag("mt5_disconnect_button")
-                        ) {
-                            Text("Disconnect", color = AegisCrimson)
-                        }
-                    }
-
-                    Button(
-                        onClick = {
-                            val parsedLot = mt5LotText.toDoubleOrNull()?.coerceIn(0.01, 50.0) ?: 0.01
-                            onConnectMt5(
-                                mt5Login,
-                                mt5Password,
-                                mt5Broker,
-                                mt5Server,
-                                mt5Symbol,
-                                parsedLot,
-                                bridgeUrl,
-                                bridgeToken
-                            )
-                        },
-                        enabled = mt5Login.isNotBlank() && mt5Broker.isNotBlank() && bridgeUrl.isNotBlank(),
-                        colors = ButtonDefaults.buttonColors(
-                            containerColor = AegisCyan,
-                            contentColor = AegisBackground
-                        ),
-                        shape = RoundedCornerShape(10.dp),
-                        modifier = Modifier
-                            .weight(1f)
-                            .height(48.dp)
-                            .testTag("mt5_connect_button")
-                    ) {
-                        Text("Connect MT5 Account", style = MaterialTheme.typography.titleSmall)
-                    }
-                }
-
-                Spacer(modifier = Modifier.height(8.dp))
-
+                Spacer(modifier = Modifier.height(6.dp))
                 TextButton(
                     onClick = onOpenDerivSheet,
                     modifier = Modifier
@@ -527,7 +567,62 @@ fun SettingsScreen(
             }
         }
 
-        // 2. Auto-Execution Engine Controls
+        // 2. Bridge Diagnostics Card (No secrets)
+        item {
+            val diag = state.bridgeDiagnostics
+            AegisGlassCard(
+                modifier = Modifier
+                    .fillMaxWidth()
+                    .testTag("bridge_diagnostics_card")
+            ) {
+                Row(
+                    modifier = Modifier.fillMaxWidth(),
+                    horizontalArrangement = Arrangement.SpaceBetween,
+                    verticalAlignment = Alignment.CenterVertically
+                ) {
+                    Row(
+                        verticalAlignment = Alignment.CenterVertically,
+                        horizontalArrangement = Arrangement.spacedBy(8.dp)
+                    ) {
+                        Icon(Icons.Default.MonitorHeart, contentDescription = null, tint = AegisCyan)
+                        Text(
+                            text = "MT5 Bridge Diagnostics",
+                            style = MaterialTheme.typography.titleMedium,
+                            color = AegisTextPrimary
+                        )
+                    }
+                    StatusPillBadge(
+                        text = diag?.operatingMode ?: "DEMO_ONLY",
+                        accentColor = if (diag?.mt5Connected == true) AegisEmerald else AegisTextMuted
+                    )
+                }
+
+                Spacer(modifier = Modifier.height(8.dp))
+                if (diag == null) {
+                    Text(
+                        text = "Tap \"Test Bridge\" or connect to inspect verified broker, actual MT5 server, terminal build, and symbol resolution.",
+                        style = MaterialTheme.typography.bodySmall,
+                        color = AegisTextSecondary
+                    )
+                } else {
+                    DiagnosticRow("Terminal", "${diag.terminalName ?: "MetaTrader 5"} (Build ${diag.terminalBuild ?: "--"})")
+                    DiagnosticRow("Expected Broker", diag.expectedBroker)
+                    DiagnosticRow("MT5 Reported Broker", "${diag.actualBroker ?: "--"} ${if (diag.brokerVerified) "[VERIFIED]" else "[MISMATCH]"}")
+                    DiagnosticRow("MT5 Reported Server", "${diag.actualServer ?: "--"} ${if (diag.serverVerified) "[VERIFIED]" else "[MISMATCH]"}")
+                    DiagnosticRow("Account & Mode", "#${diag.accountLogin ?: "--"} • ${diag.accountType ?: "--"} • Demo=${diag.demoVerified}")
+                    DiagnosticRow(
+                        "Mapped Symbols",
+                        if (diag.resolvedSymbols.isEmpty()) "Pending symbol discovery"
+                        else diag.resolvedSymbols.entries.joinToString { "${it.key}->${it.value}" }
+                    )
+                    diag.lastError?.let {
+                        DiagnosticRow("Last Diagnostic Note", it)
+                    }
+                }
+            }
+        }
+
+        // 3. Bridge Safety Controls (Scanning vs Demo Execution)
         item {
             AegisGlassCard(
                 modifier = Modifier
@@ -545,88 +640,106 @@ fun SettingsScreen(
                     ) {
                         Icon(Icons.Default.AutoMode, contentDescription = null, tint = AegisEmerald)
                         Text(
-                            text = "MT5 Auto-Execution Engine",
+                            text = "Scanning & Execution Gate",
                             style = MaterialTheme.typography.titleMedium,
                             color = AegisTextPrimary
                         )
                     }
                     StatusPillBadge(
-                        text = state.executionMode.label,
-                        accentColor = when (state.executionMode) {
-                            ExecutionMode.MT5_AUTO_EXECUTION, ExecutionMode.DERIV_DEMO_EXECUTION -> AegisEmerald
-                            ExecutionMode.LIVE_DISABLED -> AegisCrimson
-                            ExecutionMode.PAPER_MODE -> AegisCyan
-                        }
+                        text = if (acc.executionEnabled) "DEMO EXEC ARMED" else "EXEC DISABLED",
+                        accentColor = if (acc.executionEnabled) AegisEmerald else AegisGold
                     )
                 }
+
+                Spacer(modifier = Modifier.height(8.dp))
+                Text(
+                    text = "Signal scanning and automated execution are strictly decoupled. Execution starts DISABLED by default on startup/reconnect and rejects all non-demo accounts.",
+                    style = MaterialTheme.typography.bodySmall,
+                    color = AegisTextSecondary
+                )
 
                 Spacer(modifier = Modifier.height(10.dp))
 
                 Row(
                     modifier = Modifier.fillMaxWidth(),
-                    horizontalArrangement = Arrangement.SpaceBetween,
-                    verticalAlignment = Alignment.CenterVertically
+                    horizontalArrangement = Arrangement.spacedBy(8.dp)
                 ) {
-                    Column(modifier = Modifier.weight(1f)) {
-                        Text(
-                            text = "Auto-Execute MT5 Trades",
-                            style = MaterialTheme.typography.titleSmall,
-                            color = AegisTextPrimary
-                        )
-                        Text(
-                            text = "Automatically execute BUY/SELL orders on your connected MT5 account when Risk Governor & Multi-Agent Consensus align.",
-                            style = MaterialTheme.typography.bodySmall,
-                            color = AegisTextSecondary
-                        )
+                    Button(
+                        onClick = onStartScanning,
+                        enabled = isConnected && !acc.scanningEnabled,
+                        colors = ButtonDefaults.buttonColors(containerColor = AegisCyan, contentColor = AegisBackground),
+                        shape = RoundedCornerShape(10.dp),
+                        modifier = Modifier
+                            .weight(1f)
+                            .height(48.dp)
+                            .testTag("start_scanning_button")
+                    ) {
+                        Icon(Icons.Default.PlayArrow, contentDescription = null, modifier = Modifier.size(18.dp))
+                        Spacer(modifier = Modifier.width(4.dp))
+                        Text("Start Scan", style = MaterialTheme.typography.labelLarge)
                     }
-                    Switch(
-                        checked = cfg.autoExecuteEnabled,
-                        onCheckedChange = { enabled ->
-                            onUpdateAutomation(enabled, null, null, null, null)
-                        },
-                        colors = SwitchDefaults.colors(checkedThumbColor = AegisEmerald),
-                        modifier = Modifier.testTag("auto_execute_switch")
-                    )
+
+                    OutlinedButton(
+                        onClick = onStopScanning,
+                        enabled = isConnected && acc.scanningEnabled,
+                        border = BorderStroke(1.dp, AegisBorderSubtle),
+                        shape = RoundedCornerShape(10.dp),
+                        modifier = Modifier
+                            .weight(1f)
+                            .height(48.dp)
+                            .testTag("stop_scanning_button")
+                    ) {
+                        Icon(Icons.Default.Stop, contentDescription = null, tint = AegisTextPrimary, modifier = Modifier.size(18.dp))
+                        Spacer(modifier = Modifier.width(4.dp))
+                        Text("Stop Scan", color = AegisTextPrimary, style = MaterialTheme.typography.labelLarge)
+                    }
                 }
 
-                Spacer(modifier = Modifier.height(8.dp))
-                HorizontalDivider(color = AegisBorderSubtle)
                 Spacer(modifier = Modifier.height(8.dp))
 
                 Row(
                     modifier = Modifier.fillMaxWidth(),
-                    horizontalArrangement = Arrangement.SpaceBetween,
-                    verticalAlignment = Alignment.CenterVertically
+                    horizontalArrangement = Arrangement.spacedBy(8.dp)
                 ) {
-                    Column(modifier = Modifier.weight(1f)) {
-                        Text(
-                            text = "Allow Live (Real Money) MT5 Execution",
-                            style = MaterialTheme.typography.titleSmall,
-                            color = if (cfg.allowLiveMt5AutoExecute) AegisGold else AegisTextPrimary
-                        )
-                        Text(
-                            text = "Keep OFF to restrict auto-execution strictly to MT5 Demo/Trial accounts.",
-                            style = MaterialTheme.typography.bodySmall,
-                            color = AegisTextSecondary
-                        )
+                    Button(
+                        onClick = { showDemoExecConfirm = true },
+                        enabled = isConnected && acc.isVirtual && acc.brokerVerified && !acc.executionEnabled,
+                        colors = ButtonDefaults.buttonColors(containerColor = AegisEmerald, contentColor = AegisBackground),
+                        shape = RoundedCornerShape(10.dp),
+                        modifier = Modifier
+                            .weight(1f)
+                            .height(48.dp)
+                            .testTag("authorize_demo_exec_button")
+                    ) {
+                        Text("Enable Demo Exec", style = MaterialTheme.typography.labelMedium)
                     }
-                    Switch(
-                        checked = cfg.allowLiveMt5AutoExecute,
-                        onCheckedChange = { allow ->
-                            if (allow) {
-                                showLiveExecConfirm = true
-                            } else {
-                                onUpdateAutomation(null, false, null, null, null)
-                            }
-                        },
-                        colors = SwitchDefaults.colors(checkedThumbColor = AegisGold),
-                        modifier = Modifier.testTag("allow_live_mt5_switch")
+
+                    OutlinedButton(
+                        onClick = onDisableExecution,
+                        enabled = isConnected && acc.executionEnabled,
+                        border = BorderStroke(1.dp, AegisCrimson.copy(alpha = 0.6f)),
+                        shape = RoundedCornerShape(10.dp),
+                        modifier = Modifier
+                            .weight(1f)
+                            .height(48.dp)
+                            .testTag("disable_exec_button")
+                    ) {
+                        Text("Disable Exec", color = AegisCrimson, style = MaterialTheme.typography.labelMedium)
+                    }
+                }
+
+                state.controlFeedback?.let { msg ->
+                    Spacer(modifier = Modifier.height(8.dp))
+                    Text(
+                        text = msg,
+                        style = MaterialTheme.typography.labelSmall,
+                        color = AegisCyan
                     )
                 }
             }
         }
 
-        // 3. Real Chart Scanner & Signal Sharing
+        // 4. Real Chart Scanner & Signal Sharing
         item {
             AegisGlassCard(
                 modifier = Modifier
@@ -650,8 +763,8 @@ fun SettingsScreen(
                         )
                     }
                     StatusPillBadge(
-                        text = if (cfg.chartScannerEnabled) "SCANNING" else "PAUSED",
-                        accentColor = if (cfg.chartScannerEnabled && isConnected) AegisCyan else AegisTextMuted
+                        text = if (cfg.chartScannerEnabled || acc.scanningEnabled) "SCANNING" else "STANDBY",
+                        accentColor = if ((cfg.chartScannerEnabled || acc.scanningEnabled) && isConnected) AegisCyan else AegisTextMuted
                     )
                 }
 
@@ -669,7 +782,7 @@ fun SettingsScreen(
                             color = AegisTextPrimary
                         )
                         Text(
-                            text = "Scans real MT5 ${state.quote.symbol} M1/M5/M15 candles via 6 quant agents.",
+                            text = "Analyzes live MT5 ${state.quote.symbol} candles without placing trades unless Demo Exec is enabled.",
                             style = MaterialTheme.typography.bodySmall,
                             color = AegisTextSecondary
                         )
@@ -677,13 +790,15 @@ fun SettingsScreen(
                     Switch(
                         checked = cfg.chartScannerEnabled,
                         onCheckedChange = { enabled ->
-                            onUpdateAutomation(null, null, enabled, null, null)
+                            onUpdateAutomation(enabled, null, null)
                         },
                         colors = SwitchDefaults.colors(checkedThumbColor = AegisCyan),
                         modifier = Modifier.testTag("chart_scanner_switch")
                     )
                 }
 
+                Spacer(modifier = Modifier.height(8.dp))
+                HorizontalDivider(color = AegisBorderSubtle)
                 Spacer(modifier = Modifier.height(8.dp))
 
                 Row(
@@ -693,12 +808,12 @@ fun SettingsScreen(
                 ) {
                     Column(modifier = Modifier.weight(1f)) {
                         Text(
-                            text = "Auto-Share Signals to Webhook",
+                            text = "Auto-Share Signals to HTTPS Webhook",
                             style = MaterialTheme.typography.titleSmall,
                             color = AegisTextPrimary
                         )
                         Text(
-                            text = "Automatically push new chart signals to Telegram/Discord/HTTP webhook.",
+                            text = "Optionally forwards verified chart signals to a Discord/Slack/HTTPS endpoint.",
                             style = MaterialTheme.typography.bodySmall,
                             color = AegisTextSecondary
                         )
@@ -706,7 +821,7 @@ fun SettingsScreen(
                     Switch(
                         checked = cfg.autoShareSignalsEnabled,
                         onCheckedChange = { enabled ->
-                            onUpdateAutomation(null, null, null, enabled, webhookUrl)
+                            onUpdateAutomation(null, enabled, webhookUrl)
                         },
                         colors = SwitchDefaults.colors(checkedThumbColor = AegisCyan),
                         modifier = Modifier.testTag("auto_share_switch")
@@ -723,7 +838,7 @@ fun SettingsScreen(
                     OutlinedTextField(
                         value = webhookUrl,
                         onValueChange = { webhookUrl = it },
-                        label = { Text("Signal Webhook URL (Optional)") },
+                        label = { Text("HTTPS Signal Webhook (Optional)") },
                         placeholder = { Text("https://discord.com/api/webhooks/...") },
                         singleLine = true,
                         colors = fieldColors,
@@ -733,7 +848,7 @@ fun SettingsScreen(
                     )
                     OutlinedButton(
                         onClick = {
-                            onUpdateAutomation(null, null, null, null, webhookUrl)
+                            onUpdateAutomation(null, null, webhookUrl)
                             scanFeedback = "Webhook URL saved."
                         },
                         border = BorderStroke(1.dp, AegisBorderSubtle),
@@ -760,7 +875,7 @@ fun SettingsScreen(
                                     String.format(Locale.US, "%.2f", result.entryPrice)
                                 }"
                             } else {
-                                "Connect your MT5 / Deriv account with >= 30 live candles to scan."
+                                "Connect your MT5 Bridge with >= 30 live candles to scan."
                             }
                         },
                         colors = ButtonDefaults.buttonColors(
@@ -812,7 +927,7 @@ fun SettingsScreen(
             }
         }
 
-        // 4. Scanned Signals History & Per-Signal Share
+        // 5. Scanned Signals History & Per-Signal Share
         item {
             Text(
                 text = "Scanned MT5 Chart Signals (${state.scannedSignals.size})",
@@ -833,9 +948,9 @@ fun SettingsScreen(
                 ) {
                     Text(
                         text = if (isConnected) {
-                            "Monitoring live ${state.quote.symbol} candles. Tap \"Scan Chart Now\" for an immediate multi-agent snapshot or wait for directional consensus."
+                            "Monitoring live ${state.quote.symbol} candles. Tap \"Scan Chart Now\" for an immediate multi-agent snapshot."
                         } else {
-                            "DISCONNECTED • Connect your MT5 account above to scan real charts and share live signals."
+                            "DISCONNECTED • Connect your Windows MT5 Bridge above to scan live charts."
                         },
                         style = MaterialTheme.typography.bodySmall,
                         color = AegisTextSecondary
@@ -856,6 +971,26 @@ fun SettingsScreen(
                 )
             }
         }
+    }
+}
+
+@Composable
+private fun DiagnosticRow(label: String, value: String) {
+    Row(
+        modifier = Modifier
+            .fillMaxWidth()
+            .padding(vertical = 3.dp),
+        horizontalArrangement = Arrangement.SpaceBetween
+    ) {
+        Text(text = label, style = MaterialTheme.typography.labelSmall, color = AegisTextMuted)
+        Spacer(modifier = Modifier.width(12.dp))
+        Text(
+            text = value,
+            style = MaterialTheme.typography.labelSmall,
+            color = AegisTextPrimary,
+            maxLines = 2,
+            overflow = TextOverflow.Ellipsis
+        )
     }
 }
 
@@ -920,7 +1055,7 @@ private fun ScannedSignalItemCard(
                 signal.stopLoss?.let { String.format(Locale.US, "%.2f", it) } ?: "--"
             } | TP ${
                 signal.takeProfit?.let { String.format(Locale.US, "%.2f", it) } ?: "--"
-            }",
+            }${signal.riskRewardRatio?.let { " | RR ${String.format(Locale.US, "%.2f", it)}" } ?: ""}",
             style = MaterialTheme.typography.labelMedium,
             color = AegisCyan
         )

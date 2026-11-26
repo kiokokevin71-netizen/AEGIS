@@ -19,6 +19,16 @@ enum class ExecutionMode(val label: String) {
     LIVE_DISABLED("LIVE HARD DISABLED")
 }
 
+enum class BridgeOperatingState(val label: String) {
+    DISCONNECTED("DISCONNECTED"),
+    CONNECTING("CONNECTING"),
+    CONNECTED("CONNECTED"),
+    SCANNING("SCANNING"),
+    EXECUTION_DISABLED("EXECUTION DISABLED"),
+    DEMO_EXECUTION_ENABLED("DEMO EXECUTION ENABLED"),
+    EXECUTION_ERROR("EXECUTION ERROR")
+}
+
 enum class SignalDirection(val label: String) {
     BUY("BUY"),
     SELL("SELL"),
@@ -86,7 +96,7 @@ data class OhlcCandle(
 data class AccountTelemetry(
     val connectionStatus: ConnectionStatus = ConnectionStatus.DISCONNECTED,
     val connectionType: ConnectionType = ConnectionType.DERIV_WEBSOCKET,
-    val brokerName: String = "Deriv",
+    val brokerName: String = "Deriv.com Limited",
     val brokerServer: String = "DISCONNECTED",
     val loginId: String = "",
     val accountTypeLabel: String = "DISCONNECTED",
@@ -94,14 +104,74 @@ data class AccountTelemetry(
     val currency: String = "USD",
     val balance: Double? = null,
     val equity: Double? = null,
+    val margin: Double? = null,
     val freeMargin: Double? = null,
+    val marginLevel: Double? = null,
+    val leverage: Int? = null,
+    val tradeAllowed: Boolean = false,
+    val brokerVerified: Boolean = false,
+    val serverVerified: Boolean = false,
+    val operatingMode: String = "DEMO_ONLY",
+    val bridgeState: BridgeOperatingState = BridgeOperatingState.DISCONNECTED,
+    val scanningEnabled: Boolean = false,
+    val executionEnabled: Boolean = false,
     val floatingPnl: Double = 0.0,
     val dailyPnl: Double? = null,
     val dailyPnlPct: Double? = null,
     val fullName: String = "",
     val email: String = "",
-    val statusMessage: String = "Not connected. Add your Deriv API token or AEGIS Bridge URL.",
+    val statusMessage: String = "Not connected. Add your Deriv API token or AEGIS Windows Bridge URL.",
     val lastSyncedEpochMs: Long? = null
+)
+
+data class PendingOrder(
+    val ticket: Long,
+    val symbol: String,
+    val orderType: String,
+    val volume: Double,
+    val priceOpen: Double,
+    val sl: Double?,
+    val tp: Double?,
+    val setupTimeEpochSec: Long,
+    val comment: String = ""
+)
+
+data class BridgeDiagnostics(
+    val mt5Connected: Boolean = false,
+    val terminalInitialized: Boolean = false,
+    val terminalName: String? = null,
+    val terminalBuild: Int? = null,
+    val terminalTradeAllowed: Boolean = false,
+    val operatingMode: String = "DEMO_ONLY",
+    val expectedBroker: String = "Deriv.com Limited",
+    val actualBroker: String? = null,
+    val configuredServer: String? = null,
+    val actualServer: String? = null,
+    val accountLogin: String? = null,
+    val accountType: String? = null,
+    val brokerVerified: Boolean = false,
+    val serverVerified: Boolean = false,
+    val demoVerified: Boolean = false,
+    val scanningEnabled: Boolean = false,
+    val executionEnabled: Boolean = false,
+    val resolvedSymbols: Map<String, String> = emptyMap(),
+    val uptimeSec: Double = 0.0,
+    val lastError: String? = null
+)
+
+data class BridgeConnectionCheckResult(
+    val reachable: Boolean,
+    val authenticated: Boolean,
+    val mt5Connected: Boolean,
+    val brokerVerified: Boolean,
+    val serverVerified: Boolean,
+    val isDemo: Boolean,
+    val actualBroker: String?,
+    val actualServer: String?,
+    val operatingMode: String,
+    val state: BridgeOperatingState,
+    val message: String,
+    val checkedAtMs: Long = System.currentTimeMillis()
 )
 
 data class MarketQuote(
@@ -308,5 +378,8 @@ data class ScannedSignal(
     val rationale: String,
     val candleEpochSec: Long,
     val createdAtMs: Long,
-    val executionStatus: String
+    val executionStatus: String,
+    val riskRewardRatio: Double? = null,
+    val expiresEpochSec: Long? = null,
+    val strategy: String = "EMA_MOMENTUM_ATR_V1"
 )

@@ -205,7 +205,7 @@ fun ConnectAccountSheet(
                     ) {
                         Icon(Icons.Default.Link, contentDescription = null, tint = AegisCyan)
                         Text(
-                            text = "Connect to your AEGIS FastAPI + MetaTrader 5 terminal bridge (/api/telemetry). For full MT5 Login ID, Password, Broker/Server, Auto-Execution, and Signal Sharing, use the Settings tab.",
+                            text = "Connect to your Windows AEGIS FastAPI + MetaTrader 5 Bridge (/health, /account, /signals). MT5 credentials stay strictly on your Windows host; Android uses only the Bearer token.",
                             style = MaterialTheme.typography.bodySmall,
                             color = AegisTextSecondary
                         )
@@ -215,8 +215,8 @@ fun ConnectAccountSheet(
                 OutlinedTextField(
                     value = bridgeUrl,
                     onValueChange = { bridgeUrl = it },
-                    label = { Text("AEGIS Bridge Base URL") },
-                    placeholder = { Text("http://192.168.1.50:8000") },
+                    label = { Text("Windows Bridge Base URL") },
+                    placeholder = { Text("https://pc.tailnet.ts.net or http://10.0.2.2:8000") },
                     singleLine = true,
                     colors = fieldColors,
                     modifier = Modifier
@@ -227,7 +227,7 @@ fun ConnectAccountSheet(
                 OutlinedTextField(
                     value = bridgeToken,
                     onValueChange = { bridgeToken = it },
-                    label = { Text("Bridge Bearer Token (Optional)") },
+                    label = { Text("Bridge Bearer Token (Required)") },
                     visualTransformation = if (showToken) VisualTransformation.None else PasswordVisualTransformation(),
                     trailingIcon = {
                         IconButton(onClick = { showToken = !showToken }) {

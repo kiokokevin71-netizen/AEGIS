@@ -10,6 +10,8 @@ import com.example.domain.model.AgentProposal
 import com.example.domain.model.AiInsightState
 import com.example.domain.model.AnalyticsSummary
 import com.example.domain.model.BacktestReport
+import com.example.domain.model.BridgeConnectionCheckResult
+import com.example.domain.model.BridgeDiagnostics
 import com.example.domain.model.ClosedTrade
 import com.example.domain.model.CoordinatorDecision
 import com.example.domain.model.DailyPerformanceBucket
@@ -17,6 +19,7 @@ import com.example.domain.model.ExecutionMode
 import com.example.domain.model.JournalEntry
 import com.example.domain.model.MarketQuote
 import com.example.domain.model.OpenPosition
+import com.example.domain.model.PendingOrder
 import com.example.domain.model.RiskConfig
 import com.example.domain.model.RiskStatus
 import com.example.domain.model.ScannedSignal
@@ -38,8 +41,13 @@ data class AegisUiState(
     val adaptiveStop: AdaptiveStopTelemetry = AdaptiveStopTelemetry(),
     val riskStatus: RiskStatus = RiskStatus(),
     val openPositions: List<OpenPosition> = emptyList(),
+    val pendingOrders: List<PendingOrder> = emptyList(),
     val closedTrades: List<ClosedTrade> = emptyList(),
     val scannedSignals: List<ScannedSignal> = emptyList(),
+    val bridgeDiagnostics: BridgeDiagnostics? = null,
+    val connectionCheckResult: BridgeConnectionCheckResult? = null,
+    val isTestingConnection: Boolean = false,
+    val controlFeedback: String? = null,
     val analytics: AnalyticsSummary = AnalyticsSummary(),
     val trailing7Days: List<DailyPerformanceBucket> = emptyList(),
     val selectedDayKey: String? = null,
@@ -57,15 +65,25 @@ class AegisViewModel(application: Application) : AndroidViewModel(application) {
     private val _selectedDayKey = MutableStateFlow<String?>(null)
     private val _selectedTimeframe = MutableStateFlow("M1")
     private val _searchQuery = MutableStateFlow("")
+    private val _controlFeedback = MutableStateFlow<String?>(null)
 
     private val coreMarketFlow = combine(
         repository.storedConfig,
         repository.accountTelemetry,
         repository.marketQuote,
         repository.openPositions,
+        repository.pendingOrders,
         repository.closedTrades
-    ) { cfg, acc, quote, positions, trades ->
-        CoreBundle(cfg, acc, quote, positions, trades)
+    ) { arr ->
+        @Suppress("UNCHECKED_CAST")
+        CoreBundle(
+            cfg = arr[0] as StoredConnectionConfig,
+            acc = arr[1] as AccountTelemetry,
+            quote = arr[2] as MarketQuote,
+            positions = arr[3] as List<OpenPosition>,
+            pendingOrders = arr[4] as List<PendingOrder>,
+            trades = arr[5] as List<ClosedTrade>
+        )
     }
 
     private val quantFlow = combine(
@@ -85,6 +103,15 @@ class AegisViewModel(application: Application) : AndroidViewModel(application) {
             analytics = arr[4] as AnalyticsSummary,
             trailing7Days = arr[5] as List<DailyPerformanceBucket>
         )
+    }
+
+    private val bridgeStatusFlow = combine(
+        repository.bridgeDiagnostics,
+        repository.connectionCheckResult,
+        repository.isTestingConnection,
+        _controlFeedback
+    ) { diag, check, testing, feedback ->
+        BridgeBundle(diag, check, testing, feedback)
     }
 
     private val metaFlow = combine(
@@ -111,8 +138,9 @@ class AegisViewModel(application: Application) : AndroidViewModel(application) {
     val uiState: StateFlow<AegisUiState> = combine(
         coreMarketFlow,
         quantFlow,
+        bridgeStatusFlow,
         metaFlow
-    ) { core, quant, meta ->
+    ) { core, quant, bridge, meta ->
         val defaultToday = quant.trailing7Days.lastOrNull()?.dayKey
         AegisUiState(
             config = core.cfg,
@@ -124,8 +152,13 @@ class AegisViewModel(application: Application) : AndroidViewModel(application) {
             adaptiveStop = quant.adaptiveStop,
             riskStatus = quant.riskStatus,
             openPositions = core.positions,
+            pendingOrders = core.pendingOrders,
             closedTrades = core.trades,
             scannedSignals = meta.scannedSignals,
+            bridgeDiagnostics = bridge.diagnostics,
+            connectionCheckResult = bridge.checkResult,
+            isTestingConnection = bridge.isTesting,
+            controlFeedback = bridge.controlFeedback,
             analytics = quant.analytics,
             trailing7Days = quant.trailing7Days,
             selectedDayKey = meta.selectedDayKey ?: defaultToday,
@@ -149,9 +182,15 @@ class AegisViewModel(application: Application) : AndroidViewModel(application) {
         }
     }
 
-    fun connectMt5(
+    fun testBridgeConnection(baseUrl: String, authToken: String) {
+        viewModelScope.launch {
+            _controlFeedback.value = null
+            repository.testBridgeConnection(baseUrl, authToken)
+        }
+    }
+
+    fun saveAndConnectBridgeSettings(
         login: String,
-        password: String,
         broker: String,
         server: String,
         symbol: String,
@@ -160,9 +199,9 @@ class AegisViewModel(application: Application) : AndroidViewModel(application) {
         bridgeAuthToken: String
     ) {
         viewModelScope.launch {
-            repository.connectMt5(
+            _controlFeedback.value = null
+            repository.saveAndConnectBridgeSettings(
                 login = login,
-                password = password,
                 broker = broker,
                 server = server,
                 symbol = symbol,
@@ -173,17 +212,53 @@ class AegisViewModel(application: Application) : AndroidViewModel(application) {
         }
     }
 
+    fun startBridgeScanning() {
+        viewModelScope.launch {
+            val res = repository.startBridgeScanning()
+            _controlFeedback.value = res.fold(
+                onSuccess = { it },
+                onFailure = { "Scan failed: ${it.message}" }
+            )
+        }
+    }
+
+    fun stopBridgeScanning() {
+        viewModelScope.launch {
+            val res = repository.stopBridgeScanning()
+            _controlFeedback.value = res.fold(
+                onSuccess = { it },
+                onFailure = { "Stop failed: ${it.message}" }
+            )
+        }
+    }
+
+    fun authorizeDemoExecution() {
+        viewModelScope.launch {
+            val res = repository.authorizeDemoExecution()
+            _controlFeedback.value = res.fold(
+                onSuccess = { "DEMO_ONLY execution authorized." },
+                onFailure = { "Authorization rejected: ${it.message}" }
+            )
+        }
+    }
+
+    fun disableBridgeExecution() {
+        viewModelScope.launch {
+            val res = repository.disableBridgeExecution()
+            _controlFeedback.value = res.fold(
+                onSuccess = { "Execution disabled safely." },
+                onFailure = { "Disable failed: ${it.message}" }
+            )
+        }
+    }
+
     fun updateAutomationSettings(
-        autoExecuteEnabled: Boolean? = null,
-        allowLiveMt5AutoExecute: Boolean? = null,
         chartScannerEnabled: Boolean? = null,
         autoShareSignalsEnabled: Boolean? = null,
         signalWebhookUrl: String? = null
     ) {
         viewModelScope.launch {
             repository.updateAutomationSettings(
-                autoExecuteEnabled = autoExecuteEnabled,
-                allowLiveMt5AutoExecute = allowLiveMt5AutoExecute,
                 chartScannerEnabled = chartScannerEnabled,
                 autoShareSignalsEnabled = autoShareSignalsEnabled,
                 signalWebhookUrl = signalWebhookUrl
@@ -201,6 +276,7 @@ class AegisViewModel(application: Application) : AndroidViewModel(application) {
 
     fun disconnectAccount() {
         viewModelScope.launch {
+            _controlFeedback.value = null
             repository.disconnectAndClear()
         }
     }
@@ -291,6 +367,7 @@ class AegisViewModel(application: Application) : AndroidViewModel(application) {
         val acc: AccountTelemetry,
         val quote: MarketQuote,
         val positions: List<OpenPosition>,
+        val pendingOrders: List<PendingOrder>,
         val trades: List<ClosedTrade>
     )
 
@@ -301,6 +378,13 @@ class AegisViewModel(application: Application) : AndroidViewModel(application) {
         val riskStatus: RiskStatus,
         val analytics: AnalyticsSummary,
         val trailing7Days: List<DailyPerformanceBucket>
+    )
+
+    private data class BridgeBundle(
+        val diagnostics: BridgeDiagnostics?,
+        val checkResult: BridgeConnectionCheckResult?,
+        val isTesting: Boolean,
+        val controlFeedback: String?
     )
 
     private data class MetaBundle(

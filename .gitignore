@@ -15,4 +15,10 @@
 .cxx
 local.properties
 .env
+windows_bridge/.env
+windows_bridge/.venv/
+__pycache__/
+*.py[cod]
+*.db
+*.sqlite
 debug.keystore

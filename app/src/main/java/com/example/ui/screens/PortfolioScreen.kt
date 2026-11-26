@@ -55,11 +55,30 @@ fun PortfolioScreen(
         // 1. Account Telemetry Summary
         item {
             AegisGlassCard(highlighted = true) {
-                Text(
-                    text = "Connected Account Overview",
-                    style = MaterialTheme.typography.titleMedium,
-                    color = AegisTextPrimary
-                )
+                Row(
+                    modifier = Modifier.fillMaxWidth(),
+                    horizontalArrangement = Arrangement.SpaceBetween,
+                    verticalAlignment = Alignment.CenterVertically
+                ) {
+                    Text(
+                        text = "Connected Account Overview",
+                        style = MaterialTheme.typography.titleMedium,
+                        color = AegisTextPrimary
+                    )
+                    StatusPillBadge(
+                        text = state.account.bridgeState.label,
+                        accentColor = if (isConnected) AegisCyan else AegisTextMuted
+                    )
+                }
+                if (isConnected) {
+                    Spacer(modifier = Modifier.height(4.dp))
+                    Text(
+                        text = "${state.account.brokerName} • ${state.account.brokerServer} • #${state.account.loginId}" +
+                            (state.account.leverage?.takeIf { it > 0 }?.let { " • 1:$it" } ?: ""),
+                        style = MaterialTheme.typography.labelSmall,
+                        color = AegisTextMuted
+                    )
+                }
                 Spacer(modifier = Modifier.height(10.dp))
                 Row(
                     modifier = Modifier.fillMaxWidth(),

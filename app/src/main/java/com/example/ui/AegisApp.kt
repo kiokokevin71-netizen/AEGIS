@@ -329,10 +329,12 @@ fun AegisApp(viewModel: AegisViewModel) {
                     composable(AegisDestination.SETTINGS.route) {
                         SettingsScreen(
                             state = state,
-                            onConnectMt5 = { login, password, broker, server, symbol, lotSize, bridgeUrl, bridgeToken ->
-                                viewModel.connectMt5(
+                            onTestBridgeConnection = { bridgeUrl, bridgeToken ->
+                                viewModel.testBridgeConnection(bridgeUrl, bridgeToken)
+                            },
+                            onSaveAndConnectBridge = { login, broker, server, symbol, lotSize, bridgeUrl, bridgeToken ->
+                                viewModel.saveAndConnectBridgeSettings(
                                     login = login,
-                                    password = password,
                                     broker = broker,
                                     server = server,
                                     symbol = symbol,
@@ -343,10 +345,12 @@ fun AegisApp(viewModel: AegisViewModel) {
                             },
                             onDisconnect = { viewModel.disconnectAccount() },
                             onOpenDerivSheet = { showConnectSheet = true },
-                            onUpdateAutomation = { autoExec, allowLive, scanner, autoShare, webhook ->
+                            onStartScanning = { viewModel.startBridgeScanning() },
+                            onStopScanning = { viewModel.stopBridgeScanning() },
+                            onAuthorizeDemoExecution = { viewModel.authorizeDemoExecution() },
+                            onDisableExecution = { viewModel.disableBridgeExecution() },
+                            onUpdateAutomation = { scanner, autoShare, webhook ->
                                 viewModel.updateAutomationSettings(
-                                    autoExecuteEnabled = autoExec,
-                                    allowLiveMt5AutoExecute = allowLive,
                                     chartScannerEnabled = scanner,
                                     autoShareSignalsEnabled = autoShare,
                                     signalWebhookUrl = webhook

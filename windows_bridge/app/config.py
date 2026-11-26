@@ -1,0 +1,86 @@
+from __future__ import annotations
+
+import json
+import os
+from dataclasses import dataclass, field
+from typing import Dict, Optional
+
+from dotenv import load_dotenv
+
+
+def _parse_bool(val: Optional[str], default: bool) -> bool:
+    if val is None or val.strip() == "":
+        return default
+    return val.strip().lower() in {"1", "true", "yes", "on"}
+
+
+def _parse_symbol_map(raw: Optional[str]) -> Dict[str, str]:
+    if not raw or raw.strip() == "":
+        return {}
+    try:
+        parsed = json.loads(raw)
+        if isinstance(parsed, dict):
+            return {str(k).upper().strip(): str(v).strip() for k, v in parsed.items() if str(v).strip()}
+    except Exception:
+        pass
+    return {}
+
+
+@dataclass(frozen=True)
+class BridgeSettings:
+    host: str = "127.0.0.1"
+    port: int = 8000
+    bridge_token: str = ""
+    expected_broker: str = "Deriv.com Limited"
+    mt5_server: str = ""
+    mt5_login: Optional[int] = None
+    mt5_password: str = ""
+    mt5_path: Optional[str] = None
+    operating_mode: str = "DEMO_ONLY"
+    execution_enabled_default: bool = False
+    scanning_enabled_default: bool = False
+    max_concurrent_positions: int = 3
+    max_total_exposure_lots: float = 0.30
+    max_spread_points: float = 85.0
+    max_quote_age_sec: int = 15
+    duplicate_order_window_sec: int = 30
+    order_timeout_sec: float = 10.0
+    scan_interval_sec: float = 5.0
+    signal_ttl_sec: int = 180
+    symbol_map: Dict[str, str] = field(default_factory=dict)
+    db_path: str = "aegis_bridge.db"
+    log_level: str = "INFO"
+
+    @classmethod
+    def from_env(cls, env_file: Optional[str] = ".env") -> "BridgeSettings":
+        if env_file and os.path.exists(env_file):
+            load_dotenv(env_file, override=False)
+
+        login_raw = os.getenv("AEGIS_MT5_LOGIN", "").strip()
+        mt5_login = int(login_raw) if login_raw.isdigit() else None
+        mt5_path = os.getenv("AEGIS_MT5_PATH", "").strip() or None
+
+        return cls(
+            host=os.getenv("AEGIS_HOST", "127.0.0.1").strip() or "127.0.0.1",
+            port=int(os.getenv("AEGIS_PORT", "8000").strip() or "8000"),
+            bridge_token=os.getenv("AEGIS_BRIDGE_TOKEN", "").strip(),
+            expected_broker=os.getenv("AEGIS_EXPECTED_BROKER", "Deriv.com Limited").strip() or "Deriv.com Limited",
+            mt5_server=os.getenv("AEGIS_MT5_SERVER", "").strip(),
+            mt5_login=mt5_login,
+            mt5_password=os.getenv("AEGIS_MT5_PASSWORD", ""),
+            mt5_path=mt5_path,
+            operating_mode="DEMO_ONLY",  # Enforced during development
+            execution_enabled_default=False,  # Never auto-enable execution on startup
+            scanning_enabled_default=_parse_bool(os.getenv("AEGIS_SCANNING_ENABLED_DEFAULT"), False),
+            max_concurrent_positions=max(1, int(os.getenv("AEGIS_MAX_CONCURRENT_POSITIONS", "3") or "3")),
+            max_total_exposure_lots=max(0.01, float(os.getenv("AEGIS_MAX_TOTAL_EXPOSURE_LOTS", "0.30") or "0.30")),
+            max_spread_points=max(1.0, float(os.getenv("AEGIS_MAX_SPREAD_POINTS", "85.0") or "85.0")),
+            max_quote_age_sec=max(1, int(os.getenv("AEGIS_MAX_QUOTE_AGE_SEC", "15") or "15")),
+            duplicate_order_window_sec=max(1, int(os.getenv("AEGIS_DUPLICATE_ORDER_WINDOW_SEC", "30") or "30")),
+            order_timeout_sec=max(1.0, float(os.getenv("AEGIS_ORDER_TIMEOUT_SEC", "10.0") or "10.0")),
+            scan_interval_sec=max(1.0, float(os.getenv("AEGIS_SCAN_INTERVAL_SEC", "5.0") or "5.0")),
+            signal_ttl_sec=max(30, int(os.getenv("AEGIS_SIGNAL_TTL_SEC", "180") or "180")),
+            symbol_map=_parse_symbol_map(os.getenv("AEGIS_SYMBOL_MAP")),
+            db_path=os.getenv("AEGIS_DB_PATH", "aegis_bridge.db").strip() or "aegis_bridge.db",
+            log_level=os.getenv("AEGIS_LOG_LEVEL", "INFO").strip().upper() or "INFO",
+        )

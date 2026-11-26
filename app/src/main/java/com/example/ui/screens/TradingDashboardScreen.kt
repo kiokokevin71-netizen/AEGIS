@@ -187,6 +187,13 @@ fun TradingDashboard(
             )
         }
 
+        // Card 4b: Pending MT5 Orders (when bridge connected or orders exist)
+        if (state.pendingOrders.isNotEmpty()) {
+            item {
+                PendingOrdersCard(orders = state.pendingOrders)
+            }
+        }
+
         // Card 5: Latest Market Volatility Metrics
         item {
             MarketVolatilityMetricsCard(
@@ -354,10 +361,25 @@ private fun RealTimeBalanceCard(
             )
             Spacer(modifier = Modifier.height(4.dp))
             Text(
-                text = "${acc.brokerName} • ${acc.loginId} • Synced $lastSyncStr",
+                text = "${acc.brokerName} (${acc.brokerServer}) • #${acc.loginId} • Synced $lastSyncStr",
                 style = MaterialTheme.typography.labelSmall,
                 color = AegisTextMuted
             )
+            Spacer(modifier = Modifier.height(6.dp))
+            Row(horizontalArrangement = Arrangement.spacedBy(6.dp)) {
+                StatusPillBadge(
+                    text = acc.bridgeState.label,
+                    accentColor = if (acc.executionEnabled) AegisEmerald else AegisCyan,
+                    showDot = false
+                )
+                if (acc.leverage != null && acc.leverage > 0) {
+                    StatusPillBadge(
+                        text = "1:${acc.leverage}",
+                        accentColor = AegisGold,
+                        showDot = false
+                    )
+                }
+            }
 
             Spacer(modifier = Modifier.height(12.dp))
             HorizontalDivider(color = AegisBorderSubtle)
@@ -379,14 +401,78 @@ private fun RealTimeBalanceCard(
                     valueColor = AegisTextPrimary,
                     modifier = Modifier.weight(1f)
                 )
-                val daily = acc.dailyPnl ?: 0.0
-                val dailySign = if (daily >= 0) "+" else "-"
                 MetricTile(
-                    label = "TODAY P/L",
-                    value = "$dailySign$${String.format(Locale.US, "%.2f", abs(daily))}",
-                    valueColor = if (daily >= 0) AegisEmerald else AegisCrimson,
+                    label = "MARGIN LVL",
+                    value = acc.marginLevel?.takeIf { it > 0 }?.let { String.format(Locale.US, "%.0f%%", it) } ?: run {
+                        val daily = acc.dailyPnl ?: 0.0
+                        val dailySign = if (daily >= 0) "+" else "-"
+                        "$dailySign$${String.format(Locale.US, "%.2f", abs(daily))}"
+                    },
+                    valueColor = if ((acc.dailyPnl ?: 0.0) >= 0) AegisEmerald else AegisCrimson,
                     modifier = Modifier.weight(1f)
                 )
+            }
+        }
+    }
+}
+
+@Composable
+private fun PendingOrdersCard(
+    orders: List<com.example.domain.model.PendingOrder>
+) {
+    AegisGlassCard(
+        modifier = Modifier
+            .fillMaxWidth()
+            .testTag("pending_orders_card")
+    ) {
+        Row(
+            modifier = Modifier.fillMaxWidth(),
+            horizontalArrangement = Arrangement.SpaceBetween,
+            verticalAlignment = Alignment.CenterVertically
+        ) {
+            Text(
+                text = "Pending MT5 Orders",
+                style = MaterialTheme.typography.titleMedium,
+                color = AegisTextPrimary
+            )
+            StatusPillBadge(
+                text = "${orders.size} PENDING",
+                accentColor = AegisGold
+            )
+        }
+        Spacer(modifier = Modifier.height(10.dp))
+        Column(verticalArrangement = Arrangement.spacedBy(8.dp)) {
+            orders.forEach { order ->
+                Row(
+                    modifier = Modifier
+                        .fillMaxWidth()
+                        .clip(RoundedCornerShape(10.dp))
+                        .background(AegisInsetPanel)
+                        .border(1.dp, AegisBorderSubtle, RoundedCornerShape(10.dp))
+                        .padding(10.dp),
+                    horizontalArrangement = Arrangement.SpaceBetween,
+                    verticalAlignment = Alignment.CenterVertically
+                ) {
+                    Column {
+                        Text(
+                            text = "${order.symbol} • ${order.orderType} (#${order.ticket})",
+                            style = MaterialTheme.typography.titleSmall,
+                            color = AegisTextPrimary
+                        )
+                        Text(
+                            text = "Entry ${String.format(Locale.US, "%.2f", order.priceOpen)} | SL ${
+                                order.sl?.let { String.format(Locale.US, "%.2f", it) } ?: "--"
+                            } | TP ${order.tp?.let { String.format(Locale.US, "%.2f", it) } ?: "--"}",
+                            style = MaterialTheme.typography.labelSmall,
+                            color = AegisTextSecondary
+                        )
+                    }
+                    Text(
+                        text = "${String.format(Locale.US, "%.2f", order.volume)} lots",
+                        style = MaterialTheme.typography.labelMedium,
+                        color = AegisCyan
+                    )
+                }
             }
         }
     }
