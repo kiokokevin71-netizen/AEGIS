@@ -1,0 +1,198 @@
+rules_version = '2';
+
+service cloud.firestore {
+  match /databases/{database}/documents {
+
+    // Global default deny
+    match /{document=**} {
+      allow read, write: if false;
+    }
+
+    function isSignedIn() {
+      return request.auth != null;
+    }
+
+    function isOwner(userId) {
+      return isSignedIn() && request.auth.uid == userId;
+    }
+
+    function isValidId(id) {
+      return id is string && id.size() >= 1 && id.size() <= 160 && !id.matches('.*[/\\\\].*');
+    }
+
+    function isNonEmptyStr(val, maxLen) {
+      return val is string && val.size() >= 1 && val.size() <= maxLen;
+    }
+
+    function isOptionalStr(data, key, maxLen) {
+      return !(key in data) || (data[key] is string && data[key].size() <= maxLen);
+    }
+
+    function isOptionalNum(data, key) {
+      return !(key in data) || (data[key] is number);
+    }
+
+    function isOptionalInt(data, key) {
+      return !(key in data) || (data[key] is int);
+    }
+
+    function isValidSignalDirection(dir) {
+      return dir in ['BUY', 'SELL', 'HOLD'];
+    }
+
+    function isValidSignalStatus(st) {
+      return st in [
+        'DETECTED',
+        'VALIDATED',
+        'QUEUED',
+        'EXECUTING',
+        'EXECUTED',
+        'REJECTED',
+        'EXPIRED',
+        'CANCELLED',
+        'UNKNOWN'
+      ];
+    }
+
+    function isValidAlertCategory(cat) {
+      return cat in ['CRITICAL', 'WARNING', 'TRADE', 'INFO'];
+    }
+
+    function isValidAlertSeverity(sev) {
+      return sev in ['CRITICAL', 'WARNING', 'INFO'];
+    }
+
+    function isValidUserProfile(data, userId) {
+      return data.keys().hasAll(['uid', 'updatedAt'])
+        && data.keys().hasOnly(['uid', 'email', 'displayName', 'updatedAt'])
+        && data.uid == userId
+        && isOptionalStr(data, 'email', 256)
+        && isOptionalStr(data, 'displayName', 128)
+        && data.updatedAt is timestamp
+        && data.updatedAt <= request.time;
+    }
+
+    function isValidSignal(data) {
+      return data.keys().hasAll([
+          'symbol', 'timeframe', 'direction', 'entryPrice', 'strategy',
+          'confidence', 'regime', 'rationale', 'status', 'sourceBroker',
+          'candleEpoch', 'createdEpoch', 'expiresEpoch', 'updatedEpoch',
+          'createdAt', 'updatedAt'
+        ])
+        && data.keys().hasOnly([
+          'symbol', 'timeframe', 'direction', 'entryPrice', 'stopLoss', 'takeProfit',
+          'riskRewardRatio', 'strategy', 'confidence', 'regime', 'rationale', 'status',
+          'sourceBroker', 'ema9', 'ema21', 'ema50', 'rsi14', 'atr14', 'spreadPoints',
+          'quoteAgeSec', 'validationPassed', 'validationReasons', 'rejectionReason',
+          'executionTicket', 'executionIntentId', 'executionError', 'candleEpoch',
+          'createdEpoch', 'expiresEpoch', 'updatedEpoch', 'createdAt', 'updatedAt'
+        ])
+        && isNonEmptyStr(data.symbol, 32)
+        && isNonEmptyStr(data.timeframe, 16)
+        && isValidSignalDirection(data.direction)
+        && data.entryPrice is number && data.entryPrice > 0
+        && isOptionalNum(data, 'stopLoss')
+        && isOptionalNum(data, 'takeProfit')
+        && isOptionalNum(data, 'riskRewardRatio')
+        && isNonEmptyStr(data.strategy, 100)
+        && data.confidence is number && data.confidence >= 0.0 && data.confidence <= 1.0
+        && isNonEmptyStr(data.regime, 64)
+        && data.rationale is string && data.rationale.size() <= 500
+        && isValidSignalStatus(data.status)
+        && isNonEmptyStr(data.sourceBroker, 100)
+        && isOptionalNum(data, 'ema9')
+        && isOptionalNum(data, 'ema21')
+        && isOptionalNum(data, 'ema50')
+        && isOptionalNum(data, 'rsi14')
+        && isOptionalNum(data, 'atr14')
+        && isOptionalNum(data, 'spreadPoints')
+        && isOptionalInt(data, 'quoteAgeSec')
+        && (!('validationPassed' in data) || data.validationPassed is bool)
+        && (!('validationReasons' in data) || (data.validationReasons is list && data.validationReasons.size() <= 20))
+        && isOptionalStr(data, 'rejectionReason', 300)
+        && isOptionalInt(data, 'executionTicket')
+        && isOptionalStr(data, 'executionIntentId', 128)
+        && isOptionalStr(data, 'executionError', 300)
+        && data.candleEpoch is int
+        && data.createdEpoch is int
+        && data.expiresEpoch is int
+        && data.updatedEpoch is int
+        && data.createdAt is timestamp && data.createdAt <= request.time
+        && data.updatedAt is timestamp && data.updatedAt <= request.time;
+    }
+
+    function isValidAlert(data) {
+      return data.keys().hasAll([
+          'category', 'severity', 'source', 'message', 'dedupKey',
+          'createdEpoch', 'acknowledged', 'createdAt', 'updatedAt'
+        ])
+        && data.keys().hasOnly([
+          'category', 'severity', 'source', 'symbol', 'signalId', 'ticket',
+          'message', 'dedupKey', 'createdEpoch', 'acknowledged',
+          'acknowledgedEpoch', 'acknowledgedBy', 'createdAt', 'updatedAt'
+        ])
+        && isValidAlertCategory(data.category)
+        && isValidAlertSeverity(data.severity)
+        && isNonEmptyStr(data.source, 64)
+        && isOptionalStr(data, 'symbol', 32)
+        && isOptionalStr(data, 'signalId', 128)
+        && isOptionalInt(data, 'ticket')
+        && isNonEmptyStr(data.message, 600)
+        && isNonEmptyStr(data.dedupKey, 180)
+        && data.createdEpoch is int
+        && data.acknowledged is bool
+        && isOptionalInt(data, 'acknowledgedEpoch')
+        && isOptionalStr(data, 'acknowledgedBy', 64)
+        && data.createdAt is timestamp && data.createdAt <= request.time
+        && data.updatedAt is timestamp && data.updatedAt <= request.time;
+    }
+
+    match /users/{userId} {
+      allow get: if isOwner(userId);
+      allow list: if false;
+      allow create, update: if isOwner(userId) && isValidId(userId) && isValidUserProfile(request.resource.data, userId);
+      allow delete: if false;
+
+      match /signals/{signalId} {
+        allow get, list: if isOwner(userId);
+        allow create: if isOwner(userId) && isValidId(signalId) && isValidSignal(request.resource.data);
+        allow update: if isOwner(userId)
+          && isValidId(signalId)
+          && isValidSignal(request.resource.data)
+          && request.resource.data.createdAt == resource.data.createdAt
+          && request.resource.data.createdEpoch == resource.data.createdEpoch
+          && request.resource.data.diff(resource.data).affectedKeys().hasOnly([
+            'status',
+            'validationPassed',
+            'validationReasons',
+            'rejectionReason',
+            'executionTicket',
+            'executionIntentId',
+            'executionError',
+            'updatedEpoch',
+            'updatedAt'
+          ]);
+        allow delete: if false;
+      }
+
+      match /alerts/{alertId} {
+        allow get, list: if isOwner(userId);
+        allow create: if isOwner(userId) && isValidId(alertId) && isValidAlert(request.resource.data);
+        allow update: if isOwner(userId)
+          && isValidId(alertId)
+          && isValidAlert(request.resource.data)
+          && request.resource.data.createdAt == resource.data.createdAt
+          && request.resource.data.createdEpoch == resource.data.createdEpoch
+          && request.resource.data.dedupKey == resource.data.dedupKey
+          && request.resource.data.diff(resource.data).affectedKeys().hasOnly([
+            'acknowledged',
+            'acknowledgedEpoch',
+            'acknowledgedBy',
+            'updatedAt'
+          ]);
+        // Persistent alert history: acknowledging an alert must never delete it.
+        allow delete: if false;
+      }
+    }
+  }
+}

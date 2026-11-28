@@ -29,6 +29,29 @@ enum class BridgeOperatingState(val label: String) {
     EXECUTION_ERROR("EXECUTION ERROR")
 }
 
+enum class BridgeConnectionState(val label: String) {
+    CONNECTED("CONNECTED"),
+    CONNECTING("CONNECTING"),
+    RECONNECTING("RECONNECTING"),
+    DISCONNECTED("DISCONNECTED"),
+    AUTHENTICATION_FAILED("AUTHENTICATION FAILED")
+}
+
+data class BridgeConnectionSnapshot(
+    val state: BridgeConnectionState = BridgeConnectionState.DISCONNECTED,
+    val lastHeartbeatEpochMs: Long? = null,
+    val lastHealthCheckEpochMs: Long? = null,
+    val mt5Connected: Boolean = false,
+    val brokerVerified: Boolean = false,
+    val isDemo: Boolean = false,
+    val statusMessage: String = "Bridge disconnected.",
+    val retryAttempt: Int = 0,
+    val nextRetryDelaySec: Int? = null,
+    val consecutiveFailures: Int = 0,
+    val networkAvailable: Boolean = true,
+    val configuredUrl: String = ""
+)
+
 enum class SignalDirection(val label: String) {
     BUY("BUY"),
     SELL("SELL"),
@@ -118,10 +141,25 @@ data class AccountTelemetry(
     val floatingPnl: Double = 0.0,
     val dailyPnl: Double? = null,
     val dailyPnlPct: Double? = null,
+    val dailyStartEquity: Double? = null,
+    val peakEquity: Double? = null,
+    val bridgeDailyDrawdownPct: Double? = null,
+    val bridgePeakDrawdownPct: Double? = null,
+    val bridgeMaxDailyDrawdownPct: Double? = null,
+    val bridgeMaxPeakDrawdownPct: Double? = null,
     val fullName: String = "",
     val email: String = "",
     val statusMessage: String = "Not connected. Add your Deriv API token or AEGIS Windows Bridge URL.",
     val lastSyncedEpochMs: Long? = null
+)
+
+data class DrawdownSample(
+    val timestampMs: Long,
+    val equity: Double,
+    val dailyStartEquity: Double,
+    val peakEquity: Double,
+    val dailyDrawdownPct: Double,
+    val peakDrawdownPct: Double
 )
 
 data class PendingOrder(
@@ -363,6 +401,83 @@ sealed interface AiInsightState {
     data class Error(val message: String) : AiInsightState
 }
 
+enum class SignalStatus(val label: String) {
+    DETECTED("DETECTED"),
+    VALIDATED("VALIDATED"),
+    QUEUED("QUEUED"),
+    EXECUTING("EXECUTING"),
+    EXECUTED("EXECUTED"),
+    REJECTED("REJECTED"),
+    EXPIRED("EXPIRED"),
+    CANCELLED("CANCELLED"),
+    UNKNOWN("UNKNOWN");
+
+    companion object {
+        fun fromRaw(raw: String?): SignalStatus {
+            val clean = raw?.trim()?.uppercase().orEmpty()
+            return when {
+                clean.startsWith("SCAN_ONLY") || clean == "DETECTED" -> DETECTED
+                clean == "VALIDATED" -> VALIDATED
+                clean == "QUEUED" || clean == "PENDING" -> QUEUED
+                clean == "EXECUTING" || clean == "CLAIMED" -> EXECUTING
+                clean == "EXECUTED" || clean == "RECONCILED_FILLED" -> EXECUTED
+                clean == "REJECTED" || clean == "RECONCILED_NOT_FILLED" -> REJECTED
+                clean == "EXPIRED" -> EXPIRED
+                clean == "CANCELLED" -> CANCELLED
+                else -> entries.firstOrNull { it.name == clean } ?: UNKNOWN
+            }
+        }
+    }
+}
+
+enum class AlertCategory(val label: String) {
+    CRITICAL("Critical"),
+    WARNING("Warning"),
+    TRADE("Trade"),
+    INFO("Information");
+
+    companion object {
+        fun fromRaw(raw: String?): AlertCategory {
+            val clean = raw?.trim()?.uppercase().orEmpty()
+            return when (clean) {
+                "CRITICAL" -> CRITICAL
+                "WARNING" -> WARNING
+                "TRADE" -> TRADE
+                "INFO", "INFORMATION" -> INFO
+                else -> INFO
+            }
+        }
+    }
+}
+
+enum class AlertSeverity(val label: String) {
+    CRITICAL("CRITICAL"),
+    WARNING("WARNING"),
+    INFO("INFO");
+
+    companion object {
+        fun fromRaw(raw: String?): AlertSeverity {
+            val clean = raw?.trim()?.uppercase().orEmpty()
+            return entries.firstOrNull { it.name == clean } ?: INFO
+        }
+    }
+}
+
+enum class AlertDateFilter(val label: String) {
+    ALL("All Time"),
+    TODAY("Today"),
+    LAST_24H("Last 24h"),
+    LAST_7D("Last 7d")
+}
+
+enum class StreamConnectionState(val label: String) {
+    DISCONNECTED("OFFLINE"),
+    LIVE_WS("LIVE STREAM"),
+    POLLING_FALLBACK("POLLING"),
+    RECONNECTING("RECONNECTING"),
+    ERROR("ERROR")
+}
+
 data class ScannedSignal(
     val id: String,
     val symbol: String,
@@ -381,5 +496,53 @@ data class ScannedSignal(
     val executionStatus: String,
     val riskRewardRatio: Double? = null,
     val expiresEpochSec: Long? = null,
-    val strategy: String = "EMA_MOMENTUM_ATR_V1"
+    val strategy: String = "EMA_MOMENTUM_ATR_V1",
+    val status: SignalStatus = SignalStatus.fromRaw(executionStatus),
+    val ema9: Double? = null,
+    val ema21: Double? = null,
+    val ema50: Double? = null,
+    val rsi14: Double? = null,
+    val atr14: Double? = null,
+    val spreadPoints: Double? = null,
+    val quoteAgeSec: Int? = null,
+    val validationPassed: Boolean? = null,
+    val validationReasons: List<String> = emptyList(),
+    val rejectionReason: String? = null,
+    val updatedAtMs: Long = createdAtMs,
+    val executionTicket: Long? = null,
+    val executionIntentId: String? = null,
+    val executionError: String? = null
+)
+
+data class AegisAlert(
+    val id: String,
+    val dedupKey: String,
+    val category: AlertCategory,
+    val severity: AlertSeverity,
+    val source: String,
+    val symbol: String? = null,
+    val signalId: String? = null,
+    val ticket: Long? = null,
+    val message: String,
+    val createdEpochSec: Long,
+    val createdUtc: String,
+    val acknowledged: Boolean = false,
+    val acknowledgedEpochSec: Long? = null,
+    val acknowledgedUtc: String? = null,
+    val acknowledgedBy: String? = null
+)
+
+data class SignalsFilterState(
+    val symbol: String? = null,
+    val direction: SignalDirection? = null,
+    val timeframe: String? = null,
+    val status: SignalStatus? = null
+)
+
+data class AlertsFilterState(
+    val category: AlertCategory? = null,
+    val severity: AlertSeverity? = null,
+    val symbol: String? = null,
+    val dateFilter: AlertDateFilter = AlertDateFilter.ALL,
+    val unacknowledgedOnly: Boolean = false
 )

@@ -1,6 +1,7 @@
 package com.example.data.repository
 
 import android.content.Context
+import com.example.AegisApplication
 import com.example.data.ai.GeminiAnalystRepository
 import com.example.data.local.AegisDatabase
 import com.example.data.local.ExecutionHistoryEntity
@@ -9,14 +10,21 @@ import com.example.data.local.mapToDomain
 import com.example.data.local.toDomain
 import com.example.data.local.toEntity
 import com.example.data.remote.AegisBridgeClient
+import com.example.data.remote.BridgeConnectionManager
 import com.example.data.remote.DerivWebSocketClient
+import com.example.data.remote.FirestoreSyncRepository
 import com.example.domain.model.AccountTelemetry
 import com.example.domain.model.AdaptiveStopTelemetry
+import com.example.domain.model.AegisAlert
 import com.example.domain.model.AgentProposal
 import com.example.domain.model.AiInsightState
+import com.example.domain.model.AlertCategory
+import com.example.domain.model.AlertSeverity
 import com.example.domain.model.AnalyticsSummary
 import com.example.domain.model.BacktestReport
 import com.example.domain.model.BridgeConnectionCheckResult
+import com.example.domain.model.BridgeConnectionSnapshot
+import com.example.domain.model.BridgeConnectionState
 import com.example.domain.model.BridgeDiagnostics
 import com.example.domain.model.BridgeOperatingState
 import com.example.domain.model.ClosedTrade
@@ -24,6 +32,7 @@ import com.example.domain.model.ConnectionStatus
 import com.example.domain.model.ConnectionType
 import com.example.domain.model.CoordinatorDecision
 import com.example.domain.model.DailyPerformanceBucket
+import com.example.domain.model.DrawdownSample
 import com.example.domain.model.ExecutionMode
 import com.example.domain.model.JournalCategory
 import com.example.domain.model.JournalEntry
@@ -35,14 +44,18 @@ import com.example.domain.model.RiskConfig
 import com.example.domain.model.RiskStatus
 import com.example.domain.model.ScannedSignal
 import com.example.domain.model.SignalDirection
+import com.example.domain.model.SignalStatus
+import com.example.domain.model.StreamConnectionState
 import com.example.domain.quant.AgentEngine
 import com.example.domain.quant.Indicators
 import com.example.security.StoredConnectionConfig
 import com.example.security.TokenCryptoStore
+import com.example.util.AlertNotificationManager
 import com.example.util.DateFormatters
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.ExperimentalCoroutinesApi
+import kotlinx.coroutines.Job
 import kotlinx.coroutines.SupervisorJob
 import kotlinx.coroutines.flow.Flow
 import kotlinx.coroutines.flow.MutableStateFlow
@@ -56,23 +69,42 @@ import kotlinx.coroutines.flow.flowOn
 import kotlinx.coroutines.flow.map
 import kotlinx.coroutines.flow.stateIn
 import kotlinx.coroutines.launch
+import java.security.MessageDigest
+import java.time.Instant
+import java.util.Collections
 import java.util.Locale
 
 @OptIn(ExperimentalCoroutinesApi::class)
-class AegisRepository(context: Context) {
+class AegisRepository(
+    context: Context,
+    private var firestoreSync: FirestoreSyncRepository? = null,
+    initialUid: String? = null
+) {
 
     private val scope = CoroutineScope(SupervisorJob() + Dispatchers.IO)
-    private val cryptoStore = TokenCryptoStore(context.applicationContext)
+    private val appInstance = context.applicationContext as? AegisApplication
+    private val cryptoStore: TokenCryptoStore = appInstance?.cryptoStore ?: TokenCryptoStore(context.applicationContext)
     private val db = AegisDatabase.getInstance(context.applicationContext)
     private val journalDao = db.journalDao()
     private val signalHistoryDao = db.signalHistoryDao()
     private val executionHistoryDao = db.executionHistoryDao()
+    private val alertDao = db.alertDao()
+    private val notificationManager = AlertNotificationManager(context.applicationContext)
     private val derivClient = DerivWebSocketClient()
-    private val bridgeClient = AegisBridgeClient()
-    private val geminiAnalyst = GeminiAnalystRepository()
+    private val bridgeConnectionManager: BridgeConnectionManager = appInstance?.bridgeConnectionManager
+        ?: BridgeConnectionManager(
+            context = context.applicationContext,
+            cryptoStore = cryptoStore,
+            bridgeClient = AegisBridgeClient(),
+            enableSystemCallbacks = false
+        ).also { it.initialize() }
+    private val bridgeClient: AegisBridgeClient = bridgeConnectionManager.bridgeClient
+    private val geminiAnalyst = GeminiAnalystRepository(context.applicationContext)
 
     val storedConfig: StateFlow<StoredConnectionConfig> = cryptoStore.configFlow
         .stateIn(scope, SharingStarted.Eagerly, StoredConnectionConfig())
+
+    val bridgeConnectionSnapshot: StateFlow<BridgeConnectionSnapshot> = bridgeConnectionManager.snapshot
 
     val journalEntries: StateFlow<List<JournalEntry>> = journalDao.observeRecentEntries()
         .mapToDomain()
@@ -111,6 +143,35 @@ class AegisRepository(context: Context) {
     val bridgeDiagnostics: StateFlow<BridgeDiagnostics?> = bridgeClient.diagnostics
         .stateIn(scope, SharingStarted.Eagerly, null)
 
+    val drawdownHistory: StateFlow<List<DrawdownSample>> = storedConfig
+        .flatMapLatest { cfg ->
+            when (cfg.connectionType) {
+                ConnectionType.AEGIS_BRIDGE -> bridgeClient.drawdownHistory
+                ConnectionType.DERIV_WEBSOCKET -> derivClient.account.map { acc ->
+                    val bal = acc.balance
+                    val eq = acc.equity
+                    if (acc.connectionStatus == ConnectionStatus.CONNECTED && bal != null && bal > 0.0 && eq != null) {
+                        val dailyDd = if ((acc.dailyPnl ?: 0.0) < 0.0) {
+                            (kotlin.math.abs(acc.dailyPnl ?: 0.0) / bal) * 100.0
+                        } else 0.0
+                        listOf(
+                            DrawdownSample(
+                                timestampMs = acc.lastSyncedEpochMs ?: System.currentTimeMillis(),
+                                equity = eq,
+                                dailyStartEquity = bal,
+                                peakEquity = kotlin.math.max(bal, eq),
+                                dailyDrawdownPct = dailyDd,
+                                peakDrawdownPct = dailyDd
+                            )
+                        )
+                    } else {
+                        emptyList()
+                    }
+                }
+            }
+        }
+        .stateIn(scope, SharingStarted.Eagerly, emptyList())
+
     val closedTrades: StateFlow<List<ClosedTrade>> = storedConfig
         .flatMapLatest { cfg ->
             when (cfg.connectionType) {
@@ -139,14 +200,33 @@ class AegisRepository(context: Context) {
         _localSignals,
         signalHistoryDao.observeRecentSignals().map { rows -> rows.map { it.toDomain() } }
     ) { remote, local, persisted ->
-        (remote + local + persisted)
+        (remote + persisted + local)
             .distinctBy { it.id }
             .sortedByDescending { it.createdAtMs }
-            .take(30)
+            .take(100)
     }.stateIn(scope, SharingStarted.Eagerly, emptyList())
+
+    val alerts: StateFlow<List<AegisAlert>> = alertDao.observeAllAlerts()
+        .map { rows -> rows.map { it.toDomain() } }
+        .stateIn(scope, SharingStarted.Eagerly, emptyList())
+
+    val unreadAlertCount: StateFlow<Int> = alertDao.observeUnreadCount()
+        .stateIn(scope, SharingStarted.Eagerly, 0)
+
+    val criticalUnreadAlertCount: StateFlow<Int> = alertDao.observeCriticalUnreadCount()
+        .stateIn(scope, SharingStarted.Eagerly, 0)
+
+    val streamState: StateFlow<StreamConnectionState> = bridgeClient.streamState
 
     private var lastAutoConnectedSignature: String? = null
     private var lastProcessedSignalKey: String? = null
+    private var aiAnalysisJob: Job? = null
+    private var firestoreSignalsJob: Job? = null
+    private var firestoreAlertsJob: Job? = null
+    private var activeUid: String? = initialUid
+    private var lastDecryptionWarningLogged: Boolean = false
+    private var wasBridgeConnected: Boolean = false
+    private val sharedSignalIds = Collections.synchronizedSet(mutableSetOf<String>())
 
     init {
         scope.launch {
@@ -170,27 +250,95 @@ class AegisRepository(context: Context) {
             }
         }
         scope.launch {
-            cryptoStore.configFlow.collect { cfg ->
-                val sig = when (cfg.connectionType) {
-                    ConnectionType.DERIV_WEBSOCKET -> "DRV:${cfg.derivAppId}:${cfg.derivApiToken.hashCode()}"
-                    ConnectionType.AEGIS_BRIDGE ->
-                        "BRG:${cfg.bridgeBaseUrl}:${cfg.bridgeAuthToken.hashCode()}:${cfg.mt5Broker}:${cfg.mt5Server}:${cfg.mt5Symbol}"
+            bridgeClient.bridgeSignals.collect { remoteSignals ->
+                if (remoteSignals.isNotEmpty()) {
+                    signalHistoryDao.upsertAll(remoteSignals.map { it.toEntity() })
+                    val sync = firestoreSync
+                    if (sync != null && !activeUid.isNullOrBlank()) {
+                        remoteSignals.take(25).forEach { sig -> sync.upsertSignal(sig) }
+                    }
                 }
-                if (sig != lastAutoConnectedSignature) {
-                    if (cfg.connectionType == ConnectionType.DERIV_WEBSOCKET && cfg.derivApiToken.isNotBlank()) {
-                        lastAutoConnectedSignature = sig
-                        bridgeClient.disconnect()
-                        derivClient.connect(cfg.derivAppId, cfg.derivApiToken)
-                    } else if (cfg.connectionType == ConnectionType.AEGIS_BRIDGE && cfg.bridgeBaseUrl.isNotBlank()) {
-                        lastAutoConnectedSignature = sig
-                        derivClient.disconnect()
-                        bridgeClient.connect(
-                            url = cfg.bridgeBaseUrl,
-                            bearerToken = cfg.bridgeAuthToken,
-                            expectedBroker = cfg.mt5Broker,
-                            expectedServer = cfg.mt5Server,
-                            symbol = cfg.mt5Symbol
+            }
+        }
+        scope.launch {
+            bridgeClient.bridgeAlerts.collect { remoteAlerts ->
+                if (remoteAlerts.isNotEmpty()) {
+                    val inserted = alertDao.upsertAuthoritative(remoteAlerts.map { it.toEntity() })
+                    val sync = firestoreSync
+                    inserted.forEach { entity ->
+                        val domain = entity.toDomain()
+                        notificationManager.notifyIfEligible(domain)
+                        if (sync != null && !activeUid.isNullOrBlank()) {
+                            sync.upsertAlert(domain)
+                        }
+                    }
+                }
+            }
+        }
+        scope.launch {
+            bridgeClient.liveAlertEvents.collect { liveAlert ->
+                val inserted = alertDao.upsertAuthoritative(listOf(liveAlert.toEntity()))
+                val sync = firestoreSync
+                if (inserted.isNotEmpty()) {
+                    notificationManager.notifyIfEligible(liveAlert)
+                }
+                if (sync != null && !activeUid.isNullOrBlank()) {
+                    sync.upsertAlert(liveAlert)
+                }
+            }
+        }
+        scope.launch {
+            combine(
+                bridgeConnectionManager.snapshot,
+                storedConfig
+            ) { snap, cfg ->
+                snap to cfg
+            }.collect { (snap, cfg) ->
+                if (cfg.connectionType != ConnectionType.AEGIS_BRIDGE) {
+                    wasBridgeConnected = false
+                    return@collect
+                }
+                if (snap.state == BridgeConnectionState.CONNECTED) {
+                    wasBridgeConnected = true
+                } else if (wasBridgeConnected &&
+                    (snap.state == BridgeConnectionState.RECONNECTING || snap.state == BridgeConnectionState.AUTHENTICATION_FAILED)
+                ) {
+                    wasBridgeConnected = false
+                    emitClientEdgeAlert(
+                        dedupKey = "client_bridge_unreachable:${snap.configuredUrl}:${snap.lastHeartbeatEpochMs ?: 0L}",
+                        category = AlertCategory.CRITICAL,
+                        severity = AlertSeverity.CRITICAL,
+                        source = "android_bridge_client",
+                        message = snap.statusMessage.ifBlank { "Windows AEGIS Bridge connection lost." }
+                    )
+                }
+            }
+        }
+        if (!initialUid.isNullOrBlank() && firestoreSync != null) {
+            attachFirestoreSync(initialUid, firestoreSync)
+        }
+        scope.launch {
+            cryptoStore.configFlow.collect { cfg ->
+                if (cfg.tokenDecryptionError) {
+                    if (!lastDecryptionWarningLogged) {
+                        lastDecryptionWarningLogged = true
+                        appendJournal(
+                            category = JournalCategory.CONNECTION,
+                            severity = JournalSeverity.ERROR,
+                            title = "Stored Token Decryption Failed",
+                            details = "Android Keystore could not decrypt saved API or Bridge tokens. Re-enter and save your tokens in Settings."
                         )
+                    }
+                } else {
+                    lastDecryptionWarningLogged = false
+                }
+
+                if (cfg.connectionType == ConnectionType.DERIV_WEBSOCKET && cfg.derivApiToken.isNotBlank()) {
+                    val sig = "DRV:${cfg.derivAppId}:${sha256Short(cfg.derivApiToken)}"
+                    if (sig != lastAutoConnectedSignature) {
+                        lastAutoConnectedSignature = sig
+                        bridgeConnectionManager.pauseForNonBridgeMode()
+                        derivClient.connect(cfg.derivAppId, cfg.derivApiToken)
                     }
                 }
             }
@@ -263,6 +411,42 @@ class AegisRepository(context: Context) {
     }
 
     private fun observeLiveScannerAndAutoExecutor() {
+        // Authoritative Windows Bridge signal forwarding: bridge owns scanning, claiming, risk checks & execution.
+        scope.launch {
+            combine(
+                bridgeClient.bridgeSignals,
+                accountTelemetry,
+                storedConfig
+            ) { signals, acc, cfg ->
+                Triple(signals, acc, cfg)
+            }.collect { (signals, acc, cfg) ->
+                if (cfg.connectionType != ConnectionType.AEGIS_BRIDGE) return@collect
+                if (acc.connectionStatus != ConnectionStatus.CONNECTED) return@collect
+                if (!cfg.autoShareSignalsEnabled || cfg.signalWebhookUrl.isBlank()) return@collect
+
+                val nowSec = System.currentTimeMillis() / 1000L
+                for (signal in signals) {
+                    if (signal.direction != SignalDirection.BUY && signal.direction != SignalDirection.SELL) continue
+                    val expires = signal.expiresEpochSec
+                    if (expires != null && expires < nowSec) continue
+                    if (!sharedSignalIds.add(signal.id)) continue
+
+                    val whRes = bridgeClient.postSignalWebhook(cfg.signalWebhookUrl, signal)
+                    if (whRes.isSuccess) {
+                        val updated = signal.copy(
+                            rationale = if (signal.rationale.contains("Webhook shared")) {
+                                signal.rationale
+                            } else {
+                                "${signal.rationale} • Webhook shared"
+                            }
+                        )
+                        signalHistoryDao.upsert(updated.toEntity())
+                    }
+                }
+            }
+        }
+
+        // Deriv WebSocket observation only (no client-side competing MT5 /orders/execute calls)
         scope.launch {
             combine(
                 accountTelemetry,
@@ -284,8 +468,9 @@ class AegisRepository(context: Context) {
                     cfg = arr[6] as StoredConnectionConfig
                 )
             }.collect { snap ->
+                if (snap.cfg.connectionType == ConnectionType.AEGIS_BRIDGE) return@collect
                 if (snap.acc.connectionStatus != ConnectionStatus.CONNECTED) return@collect
-                if (!snap.cfg.chartScannerEnabled && !snap.acc.scanningEnabled) return@collect
+                if (!snap.cfg.chartScannerEnabled) return@collect
                 if (snap.quote.m1Candles.size < 30 || snap.quote.bid == null) return@collect
                 val action = snap.coord.action
                 if (action != SignalDirection.BUY && action != SignalDirection.SELL) return@collect
@@ -314,73 +499,7 @@ class AegisRepository(context: Context) {
                     entry - slDist * 1.8
                 }
 
-                // Safety: Execution requires explicit bridge authorization, demo verification, and broker/server match.
-                val canAutoExec = snap.cfg.connectionType == ConnectionType.AEGIS_BRIDGE &&
-                    snap.acc.executionEnabled &&
-                    snap.acc.isVirtual &&
-                    snap.acc.brokerVerified &&
-                    snap.acc.serverVerified &&
-                    !snap.cfg.agentsPaused &&
-                    !snap.cfg.newEntriesStopped &&
-                    !snap.cfg.killSwitchActive &&
-                    snap.risk.vetoReason == null
-
-                val execStatus = if (canAutoExec) {
-                    val res = bridgeClient.executeDemoOrder(
-                        symbol = snap.quote.symbol,
-                        direction = action,
-                        volumeLots = snap.cfg.mt5LotSize,
-                        stopLoss = sl,
-                        takeProfit = tp,
-                        signalId = dedupKey,
-                        comment = "AEGIS_${snap.coord.winningAgent.take(10)}"
-                    )
-                    res.fold(
-                        onSuccess = { receipt ->
-                            executionHistoryDao.insert(
-                                ExecutionHistoryEntity(
-                                    timestampMs = System.currentTimeMillis(),
-                                    symbol = receipt.brokerSymbol,
-                                    direction = receipt.direction,
-                                    volume = receipt.volume,
-                                    entryPrice = receipt.filledPrice,
-                                    stopLoss = receipt.stopLoss,
-                                    takeProfit = receipt.takeProfit,
-                                    executed = receipt.executed,
-                                    retcode = receipt.retcode,
-                                    ticket = receipt.ticket,
-                                    message = receipt.comment
-                                )
-                            )
-                            "DEMO EXECUTED #${receipt.ticket ?: "--"}"
-                        },
-                        onFailure = { err ->
-                            executionHistoryDao.insert(
-                                ExecutionHistoryEntity(
-                                    timestampMs = System.currentTimeMillis(),
-                                    symbol = snap.quote.symbol,
-                                    direction = action.label,
-                                    volume = snap.cfg.mt5LotSize,
-                                    entryPrice = entry,
-                                    stopLoss = sl,
-                                    takeProfit = tp,
-                                    executed = false,
-                                    retcode = 400,
-                                    ticket = null,
-                                    message = err.message ?: "Execution rejected"
-                                )
-                            )
-                            "EXEC REJECTED: ${err.message?.take(30) ?: "error"}"
-                        }
-                    )
-                } else if (snap.acc.executionEnabled && snap.risk.vetoReason != null) {
-                    "RISK VETO: ${snap.risk.vetoReason.take(24)}"
-                } else if (snap.acc.executionEnabled && !snap.acc.isVirtual) {
-                    "LIVE REJECTED (DEMO ONLY)"
-                } else {
-                    "SCAN ONLY (EXEC DISABLED)"
-                }
-
+                val execStatus = SignalStatus.DETECTED.label
                 val rr = if (sl != entry) kotlin.math.abs(tp - entry) / kotlin.math.abs(entry - sl) else null
                 val signal = ScannedSignal(
                     id = dedupKey,
@@ -400,22 +519,36 @@ class AegisRepository(context: Context) {
                     executionStatus = execStatus,
                     riskRewardRatio = rr,
                     expiresEpochSec = (System.currentTimeMillis() / 1000L) + 180L,
-                    strategy = "MULTI_AGENT_ARBITRATION"
+                    strategy = "MULTI_AGENT_ARBITRATION",
+                    status = SignalStatus.DETECTED,
+                    ema9 = snap.quote.ema9,
+                    ema21 = snap.quote.ema21,
+                    ema50 = snap.quote.ema50,
+                    rsi14 = snap.quote.rsi14,
+                    atr14 = snap.quote.atr14,
+                    spreadPoints = snap.quote.spreadPoints,
+                    quoteAgeSec = snap.quote.quoteAgeSec?.toInt()
                 )
 
                 _localSignals.value = (listOf(signal) + _localSignals.value).distinctBy { it.id }.take(25)
                 signalHistoryDao.upsert(signal.toEntity())
                 appendJournal(
-                    category = if (execStatus.startsWith("DEMO EXECUTED")) JournalCategory.EXECUTION else JournalCategory.SIGNAL,
-                    severity = if (execStatus.startsWith("DEMO EXECUTED")) JournalSeverity.SUCCESS else JournalSeverity.INFO,
-                    title = "MT5 Chart Signal: ${action.label} ${snap.quote.symbol}",
+                    category = JournalCategory.SIGNAL,
+                    severity = JournalSeverity.INFO,
+                    title = "Chart Signal: ${action.label} ${snap.quote.symbol}",
                     details = "${snap.coord.consensusSummary} @ ${String.format(Locale.US, "%.2f", entry)} • $execStatus"
                 )
 
-                if (snap.cfg.autoShareSignalsEnabled && snap.cfg.signalWebhookUrl.isNotBlank()) {
+                if (snap.cfg.autoShareSignalsEnabled && snap.cfg.signalWebhookUrl.isNotBlank() && sharedSignalIds.add(signal.id)) {
                     val whRes = bridgeClient.postSignalWebhook(snap.cfg.signalWebhookUrl, signal)
                     if (whRes.isSuccess) {
-                        val updated = signal.copy(executionStatus = "${signal.executionStatus} • SHARED")
+                        val updated = signal.copy(
+                            rationale = if (signal.rationale.contains("Webhook shared")) {
+                                signal.rationale
+                            } else {
+                                "${signal.rationale} • Webhook shared"
+                            }
+                        )
                         _localSignals.value = _localSignals.value.map { if (it.id == signal.id) updated else it }
                         signalHistoryDao.upsert(updated.toEntity())
                     }
@@ -464,7 +597,7 @@ class AegisRepository(context: Context) {
 
     suspend fun connectDeriv(appId: String, apiToken: String) {
         cryptoStore.saveDerivCredentials(appId, apiToken)
-        bridgeClient.disconnect()
+        bridgeConnectionManager.pauseForNonBridgeMode()
         derivClient.connect(appId, apiToken)
         appendJournal(
             JournalCategory.CONNECTION,
@@ -475,21 +608,24 @@ class AegisRepository(context: Context) {
     }
 
     suspend fun connectBridge(baseUrl: String, authToken: String) {
-        cryptoStore.saveBridgeCredentials(baseUrl, authToken)
-        derivClient.disconnect()
         val cfg = storedConfig.value
-        bridgeClient.connect(
-            url = baseUrl,
-            bearerToken = authToken,
-            expectedBroker = cfg.mt5Broker,
-            expectedServer = cfg.mt5Server,
-            symbol = cfg.mt5Symbol
+        val effectiveToken = authToken.trim().ifBlank { cfg.bridgeAuthToken }
+        cryptoStore.saveBridgeCredentials(baseUrl, effectiveToken)
+        derivClient.disconnect()
+        bridgeConnectionManager.connectWithConfig(
+            cfg.copy(
+                connectionType = ConnectionType.AEGIS_BRIDGE,
+                bridgeBaseUrl = baseUrl.trim().trimEnd('/'),
+                bridgeAuthToken = effectiveToken,
+                bridgeSessionActive = true
+            ),
+            resetAuthFailure = true
         )
         appendJournal(
             JournalCategory.CONNECTION,
             JournalSeverity.INFO,
             "AEGIS Windows Bridge Connect",
-            "Connecting to FastAPI MT5 Bridge at $baseUrl."
+            "Connecting to FastAPI MT5 Bridge at ${baseUrl.trim().trimEnd('/')}."
         )
     }
 
@@ -504,7 +640,7 @@ class AegisRepository(context: Context) {
     ) {
         val cleanBroker = broker.trim().ifBlank { "Deriv.com Limited" }
         val cleanServer = server.trim()
-        val effectiveToken = bridgeAuthToken.ifBlank { storedConfig.value.bridgeAuthToken }
+        val effectiveToken = bridgeAuthToken.trim().ifBlank { storedConfig.value.bridgeAuthToken }
         cryptoStore.saveBridgeSettings(
             login = login,
             broker = cleanBroker,
@@ -515,18 +651,39 @@ class AegisRepository(context: Context) {
             bridgeAuthToken = effectiveToken
         )
         derivClient.disconnect()
-        bridgeClient.connect(
-            url = bridgeBaseUrl,
-            bearerToken = effectiveToken,
-            expectedBroker = cleanBroker,
-            expectedServer = cleanServer,
-            symbol = symbol
+        bridgeConnectionManager.connectWithConfig(
+            storedConfig.value.copy(
+                connectionType = ConnectionType.AEGIS_BRIDGE,
+                mt5Login = login.trim(),
+                mt5Broker = cleanBroker,
+                mt5Server = cleanServer,
+                mt5Symbol = symbol.trim().ifBlank { "XAUUSD" }.uppercase(Locale.US),
+                mt5LotSize = lotSize.coerceIn(0.01, 50.0),
+                bridgeBaseUrl = bridgeBaseUrl.trim().trimEnd('/'),
+                bridgeAuthToken = effectiveToken,
+                bridgeSessionActive = true
+            ),
+            resetAuthFailure = true
         )
         appendJournal(
             JournalCategory.CONNECTION,
             JournalSeverity.INFO,
             "Windows MT5 Bridge Connected",
-            "Bridge URL $bridgeBaseUrl • Broker: $cleanBroker • Server: ${cleanServer.ifBlank { "MT5 Terminal Active" }} • Symbol: $symbol (Execution DISABLED by default)."
+            "Bridge URL ${bridgeBaseUrl.trim().trimEnd('/')} • Broker: $cleanBroker • Server: ${cleanServer.ifBlank { "MT5 Terminal Active" }} • Symbol: $symbol (Auto-scan & verified DEMO_ONLY execution enabled)."
+        )
+    }
+
+    suspend fun setBackgroundMonitoringEnabled(enabled: Boolean) {
+        bridgeConnectionManager.setBackgroundMonitoringEnabled(enabled)
+        appendJournal(
+            JournalCategory.SYSTEM,
+            JournalSeverity.INFO,
+            if (enabled) "Background Monitoring Enabled" else "Background Monitoring Disabled",
+            if (enabled) {
+                "Foreground dataSync monitor started. Android Doze/OEM restrictions may still apply."
+            } else {
+                "Foreground bridge monitoring service stopped."
+            }
         )
     }
 
@@ -565,6 +722,8 @@ class AegisRepository(context: Context) {
             appendJournal(JournalCategory.RISK_VETO, JournalSeverity.ERROR, "Live Execution Blocked", msg)
             return Result.failure(IllegalStateException(msg))
         }
+        bridgeConnectionManager.markOperatorExecutionControl(enabled = true)
+        cryptoStore.updateExecutionSafety(paperMode = false, demoArmed = true)
         val res = bridgeClient.startControl(
             startScanning = true,
             authorizeDemoExecution = true,
@@ -582,6 +741,8 @@ class AegisRepository(context: Context) {
     }
 
     suspend fun disableBridgeExecution(): Result<String> {
+        bridgeConnectionManager.markOperatorExecutionControl(enabled = false)
+        cryptoStore.updateExecutionSafety(paperMode = true, demoArmed = false)
         val res = bridgeClient.stopControl(stopScanning = false, disableExecution = true)
         return res.map { status ->
             appendJournal(
@@ -658,6 +819,7 @@ class AegisRepository(context: Context) {
             else -> null
         }
         val epoch = tfCandles.lastOrNull()?.epochSec ?: (System.currentTimeMillis() / 1000L)
+        val rr = if (sl != null && sl != entry && tp != null) kotlin.math.abs(tp - entry) / kotlin.math.abs(entry - sl) else null
         val sig = ScannedSignal(
             id = "manual_${quote.symbol}_${timeframe}_$epoch",
             symbol = quote.symbol,
@@ -673,7 +835,18 @@ class AegisRepository(context: Context) {
             rationale = coord.consensusSummary,
             candleEpochSec = epoch,
             createdAtMs = System.currentTimeMillis(),
-            executionStatus = "SCAN ONLY ($timeframe)"
+            executionStatus = SignalStatus.DETECTED.label,
+            riskRewardRatio = rr,
+            expiresEpochSec = (System.currentTimeMillis() / 1000L) + 180L,
+            strategy = "MULTI_AGENT_ARBITRATION",
+            status = SignalStatus.DETECTED,
+            ema9 = quote.ema9,
+            ema21 = quote.ema21,
+            ema50 = quote.ema50,
+            rsi14 = quote.rsi14,
+            atr14 = atr,
+            spreadPoints = quote.spreadPoints,
+            quoteAgeSec = quote.quoteAgeSec?.toInt()
         )
         _localSignals.value = (listOf(sig) + _localSignals.value).distinctBy { it.id }.take(25)
         scope.launch { signalHistoryDao.upsert(sig.toEntity()) }
@@ -705,13 +878,17 @@ class AegisRepository(context: Context) {
     suspend fun disconnectAndClear() {
         lastAutoConnectedSignature = null
         lastProcessedSignalKey = null
+        lastDecryptionWarningLogged = false
+        sharedSignalIds.clear()
+        aiAnalysisJob?.cancel()
+        aiAnalysisJob = null
+        _aiState.value = AiInsightState.Idle
         _connectionCheckResult.value = null
         if (storedConfig.value.connectionType == ConnectionType.AEGIS_BRIDGE) {
             bridgeClient.stopControl(stopScanning = true, disableExecution = true)
         }
         derivClient.disconnect("Disconnected by operator")
-        bridgeClient.disconnect("Disconnected by operator")
-        cryptoStore.clearCredentials()
+        bridgeConnectionManager.disconnectAndClearSession()
         appendJournal(
             JournalCategory.CONNECTION,
             JournalSeverity.WARNING,
@@ -720,17 +897,151 @@ class AegisRepository(context: Context) {
         )
     }
 
+    fun attachFirestoreSync(uid: String, sync: FirestoreSyncRepository?) {
+        if (sync == null || uid.isBlank()) return
+        detachFirestoreSync()
+        activeUid = uid
+        firestoreSync = sync
+        firestoreSignalsJob = scope.launch {
+            sync.observeSignals(uid).collect { cloudSignals ->
+                if (cloudSignals.isNotEmpty()) {
+                    signalHistoryDao.upsertAll(cloudSignals.map { it.toEntity() })
+                }
+            }
+        }
+        firestoreAlertsJob = scope.launch {
+            sync.observeAlerts(uid).collect { cloudAlerts ->
+                if (cloudAlerts.isNotEmpty()) {
+                    alertDao.upsertAuthoritative(cloudAlerts.map { it.toEntity() })
+                }
+            }
+        }
+    }
+
+    fun detachFirestoreSync() {
+        firestoreSignalsJob?.cancel()
+        firestoreSignalsJob = null
+        firestoreAlertsJob?.cancel()
+        firestoreAlertsJob = null
+        activeUid = null
+    }
+
+    suspend fun refreshSignalsAndAlerts(): Result<Unit> {
+        val cfg = storedConfig.value
+        if (cfg.connectionType != ConnectionType.AEGIS_BRIDGE || cfg.bridgeBaseUrl.isBlank()) {
+            return Result.success(Unit)
+        }
+        val sigRes = bridgeClient.fetchSignalsHistory(limit = 50, offset = 0)
+        val alertRes = bridgeClient.fetchAlerts(limit = 100, offset = 0)
+        bridgeClient.syncAllOnce()
+
+        sigRes.onSuccess { page ->
+            if (page.items.isNotEmpty()) {
+                signalHistoryDao.upsertAll(page.items.map { it.toEntity() })
+                val sync = firestoreSync
+                if (sync != null && !activeUid.isNullOrBlank()) {
+                    page.items.take(25).forEach { sig -> sync.upsertSignal(sig) }
+                }
+            }
+        }
+        alertRes.onSuccess { page ->
+            if (page.items.isNotEmpty()) {
+                val inserted = alertDao.upsertAuthoritative(page.items.map { it.toEntity() })
+                val sync = firestoreSync
+                inserted.forEach { entity ->
+                    val domain = entity.toDomain()
+                    notificationManager.notifyIfEligible(domain)
+                    if (sync != null && !activeUid.isNullOrBlank()) {
+                        sync.upsertAlert(domain)
+                    }
+                }
+            }
+        }
+        return when {
+            sigRes.isFailure -> Result.failure(sigRes.exceptionOrNull() ?: IllegalStateException("Signal refresh failed"))
+            alertRes.isFailure -> Result.failure(alertRes.exceptionOrNull() ?: IllegalStateException("Alert refresh failed"))
+            else -> Result.success(Unit)
+        }
+    }
+
+    suspend fun loadSignalDetail(signalId: String): Result<ScannedSignal> {
+        val cfg = storedConfig.value
+        if (cfg.connectionType == ConnectionType.AEGIS_BRIDGE && cfg.bridgeBaseUrl.isNotBlank()) {
+            val remote = bridgeClient.fetchSignalDetail(signalId)
+            if (remote.isSuccess) {
+                val detail = remote.getOrThrow()
+                signalHistoryDao.upsert(detail.toEntity())
+                return Result.success(detail)
+            }
+        }
+        val local = signalHistoryDao.getById(signalId)?.toDomain()
+            ?: scannedSignals.value.firstOrNull { it.id == signalId }
+        return if (local != null) {
+            Result.success(local)
+        } else {
+            Result.failure(IllegalStateException("Signal detail unavailable"))
+        }
+    }
+
+    suspend fun acknowledgeAlert(alertId: String, by: String = "android_operator"): Result<Unit> {
+        val nowSec = System.currentTimeMillis() / 1000L
+        val nowUtc = Instant.ofEpochSecond(nowSec).toString()
+        alertDao.markAcknowledged(alertId, nowSec, nowUtc, by)
+        if (storedConfig.value.connectionType == ConnectionType.AEGIS_BRIDGE && storedConfig.value.bridgeBaseUrl.isNotBlank()) {
+            bridgeClient.acknowledgeAlert(alertId, by)
+        }
+        firestoreSync?.takeIf { !activeUid.isNullOrBlank() }?.acknowledgeAlert(alertId, nowSec, by)
+        return Result.success(Unit)
+    }
+
+    suspend fun acknowledgeAllAlerts(by: String = "android_operator"): Result<Int> {
+        val nowSec = System.currentTimeMillis() / 1000L
+        val nowUtc = Instant.ofEpochSecond(nowSec).toString()
+        val unackedIds = alerts.value.filter { !it.acknowledged }.map { it.id }
+        alertDao.markAllAcknowledged(nowSec, nowUtc, by)
+        if (storedConfig.value.connectionType == ConnectionType.AEGIS_BRIDGE && storedConfig.value.bridgeBaseUrl.isNotBlank()) {
+            bridgeClient.acknowledgeAllAlerts(by)
+        }
+        val sync = firestoreSync
+        if (sync != null && !activeUid.isNullOrBlank()) {
+            unackedIds.take(50).forEach { id -> sync.acknowledgeAlert(id, nowSec, by) }
+        }
+        return Result.success(unackedIds.size)
+    }
+
+    private suspend fun emitClientEdgeAlert(
+        dedupKey: String,
+        category: AlertCategory,
+        severity: AlertSeverity,
+        source: String,
+        message: String,
+        symbol: String? = null
+    ) {
+        val nowSec = System.currentTimeMillis() / 1000L
+        val nowUtc = Instant.ofEpochSecond(nowSec).toString()
+        val alert = AegisAlert(
+            id = "client_${sha256Short(dedupKey)}_$nowSec",
+            dedupKey = dedupKey,
+            category = category,
+            severity = severity,
+            source = source,
+            symbol = symbol,
+            message = message,
+            createdEpochSec = nowSec,
+            createdUtc = nowUtc
+        )
+        val inserted = alertDao.upsertAuthoritative(listOf(alert.toEntity()))
+        if (inserted.isNotEmpty()) {
+            notificationManager.notifyIfEligible(alert)
+            firestoreSync?.takeIf { !activeUid.isNullOrBlank() }?.upsertAlert(alert)
+        }
+    }
+
     fun reconnect() {
         val cfg = storedConfig.value
         when (cfg.connectionType) {
             ConnectionType.DERIV_WEBSOCKET -> derivClient.connect(cfg.derivAppId, cfg.derivApiToken)
-            ConnectionType.AEGIS_BRIDGE -> bridgeClient.connect(
-                url = cfg.bridgeBaseUrl,
-                bearerToken = cfg.bridgeAuthToken,
-                expectedBroker = cfg.mt5Broker,
-                expectedServer = cfg.mt5Server,
-                symbol = cfg.mt5Symbol
-            )
+            ConnectionType.AEGIS_BRIDGE -> bridgeConnectionManager.manualReconnect()
         }
         appendJournal(JournalCategory.CONNECTION, JournalSeverity.INFO, "Reconnect Triggered", "Re-establishing live data stream.")
     }
@@ -741,7 +1052,8 @@ class AegisRepository(context: Context) {
             derivClient.refreshAccountData()
         } else {
             scope.launch {
-                bridgeClient.syncAllOnce()
+                bridgeConnectionManager.performSingleHealthAndSync(triggerReconnectOnFailure = true)
+                refreshSignalsAndAlerts()
             }
         }
     }
@@ -779,8 +1091,11 @@ class AegisRepository(context: Context) {
 
     suspend fun setNewEntriesStopped(stopped: Boolean) {
         cryptoStore.updateEngineControls(newEntriesStopped = stopped)
-        if (stopped && storedConfig.value.connectionType == ConnectionType.AEGIS_BRIDGE) {
-            bridgeClient.stopControl(stopScanning = false, disableExecution = true)
+        if (stopped) {
+            bridgeConnectionManager.markOperatorExecutionControl(enabled = false)
+            if (storedConfig.value.connectionType == ConnectionType.AEGIS_BRIDGE) {
+                bridgeClient.stopControl(stopScanning = false, disableExecution = true)
+            }
         }
         appendJournal(
             JournalCategory.RISK_VETO,
@@ -796,6 +1111,7 @@ class AegisRepository(context: Context) {
             newEntriesStopped = true,
             killSwitchActive = true
         )
+        bridgeConnectionManager.markOperatorExecutionControl(enabled = false)
         if (storedConfig.value.connectionType == ConnectionType.DERIV_WEBSOCKET) {
             openPositions.value.forEach { pos ->
                 derivClient.closeContractEmergency(pos.contractId)
@@ -887,7 +1203,8 @@ class AegisRepository(context: Context) {
         stopTelemetry: AdaptiveStopTelemetry,
         analytics: AnalyticsSummary
     ) {
-        scope.launch {
+        aiAnalysisJob?.cancel()
+        aiAnalysisJob = scope.launch {
             geminiAnalyst.streamMarketAndAccountAnalysis(
                 account = accountTelemetry.value,
                 quote = marketQuote.value,
@@ -924,5 +1241,11 @@ class AegisRepository(context: Context) {
 
     suspend fun clearJournal() {
         journalDao.clearAll()
+    }
+
+    private fun sha256Short(value: String): String {
+        if (value.isEmpty()) return "empty"
+        val digest = MessageDigest.getInstance("SHA-256").digest(value.toByteArray(Charsets.UTF_8))
+        return digest.take(8).joinToString("") { "%02x".format(it) }
     }
 }

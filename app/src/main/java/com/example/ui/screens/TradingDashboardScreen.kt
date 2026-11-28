@@ -48,6 +48,7 @@ import com.example.domain.model.SignalDirection
 import com.example.domain.quant.Indicators
 import com.example.ui.AegisUiState
 import com.example.ui.components.AegisGlassCard
+import com.example.ui.components.DrawdownTrackerCard
 import com.example.ui.components.HistoricalPnlLineChart
 import com.example.ui.components.MiniSparklineCanvas
 import com.example.ui.components.RecentExecutedTradesCard
@@ -161,6 +162,16 @@ fun TradingDashboard(
             HistoricalPnlLineCard(
                 state = state,
                 isConnected = isConnected
+            )
+        }
+
+        // Card 2b: Daily & Peak Drawdown Tracker
+        item {
+            DrawdownTrackerCard(
+                account = state.account,
+                riskStatus = state.riskStatus,
+                riskConfig = state.config.riskConfig,
+                samples = state.drawdownHistory
             )
         }
 

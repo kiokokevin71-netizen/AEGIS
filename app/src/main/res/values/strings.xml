@@ -1,3 +1,26 @@
 <resources>
     <string name="app_name">AEGIS</string>
+    <string name="auth_title">AEGIS Operator Sign-In</string>
+    <string name="auth_subtitle">Sign in with your Google account to sync persistent signal history and alerts across your verified demo environment.</string>
+    <string name="auth_sign_in_google">Sign in with Google</string>
+    <string name="auth_signing_in">Signing in with Google…</string>
+    <string name="auth_sign_out">Sign Out</string>
+    <string name="signals_title">Signals Window</string>
+    <string name="signals_subtitle">Authoritative bridge scanner signals &amp; lifecycle transitions</string>
+    <string name="signals_empty">No signals match the selected filters.</string>
+    <string name="signals_offline_hint">Windows Bridge offline — showing persisted signal history.</string>
+    <string name="signal_detail_title">Signal Telemetry &amp; Validation</string>
+    <string name="field_unavailable">Unavailable</string>
+    <string name="alerts_title">Alerts Centre</string>
+    <string name="alerts_subtitle">Persistent bridge, risk governor, and demo execution events</string>
+    <string name="alerts_empty">No alerts match your current filters.</string>
+    <string name="alerts_mark_all_read">Mark All Read</string>
+    <string name="alerts_acknowledge">Acknowledge</string>
+    <string name="alerts_acknowledged">Acknowledged</string>
+    <string name="notifications_permission_title">Enable Critical &amp; Trade Notifications</string>
+    <string name="notifications_permission_body">Allow Android notifications so MT5 disconnects, drawdown breaches, ambiguous executions, and demo order fills alert you immediately.</string>
+    <string name="notifications_permission_enable">Enable Notifications</string>
+    <string name="bridge_monitor_title">Background Bridge Monitoring</string>
+    <string name="bridge_monitor_subtitle">Runs an Android foreground data-sync service to maintain connection checks and alert delivery while switching apps. Android battery optimizations and OEM Doze policies may still restrict background execution.</string>
+    <string name="bridge_manual_reconnect">Reconnect</string>
 </resources>

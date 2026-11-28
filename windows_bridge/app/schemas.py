@@ -16,6 +16,31 @@ class BridgeOperatingState(str, Enum):
     EXECUTION_ERROR = "EXECUTION_ERROR"
 
 
+class SignalStatus(str, Enum):
+    DETECTED = "DETECTED"
+    VALIDATED = "VALIDATED"
+    QUEUED = "QUEUED"
+    EXECUTING = "EXECUTING"
+    EXECUTED = "EXECUTED"
+    REJECTED = "REJECTED"
+    EXPIRED = "EXPIRED"
+    CANCELLED = "CANCELLED"
+    UNKNOWN = "UNKNOWN"
+
+
+class AlertCategory(str, Enum):
+    CRITICAL = "CRITICAL"
+    WARNING = "WARNING"
+    TRADE = "TRADE"
+    INFO = "INFO"
+
+
+class AlertSeverity(str, Enum):
+    CRITICAL = "CRITICAL"
+    WARNING = "WARNING"
+    INFO = "INFO"
+
+
 class HealthResponse(BaseModel):
     status: str
     mt5_connected: bool
@@ -79,6 +104,12 @@ class AccountResponse(BaseModel):
     scanning_enabled: bool
     state_label: BridgeOperatingState
     synced_epoch: int
+    daily_start_equity: Optional[float] = None
+    peak_equity: Optional[float] = None
+    daily_drawdown_pct: Optional[float] = None
+    peak_drawdown_pct: Optional[float] = None
+    max_daily_drawdown_pct: Optional[float] = None
+    max_peak_drawdown_pct: Optional[float] = None
 
 
 class SymbolSpecResponse(BaseModel):
@@ -182,7 +213,81 @@ class SignalItem(BaseModel):
     candle_epoch: int
     created_epoch: int
     expires_epoch: int
-    execution_status: str = "SCAN_ONLY"
+    execution_status: str = "DETECTED"
+    status: str = "DETECTED"
+    ema9: Optional[float] = None
+    ema21: Optional[float] = None
+    ema50: Optional[float] = None
+    rsi14: Optional[float] = None
+    atr14: Optional[float] = None
+    spread_points: Optional[float] = None
+    quote_age_sec: Optional[int] = None
+    validation_passed: Optional[bool] = None
+    validation_reasons: List[str] = Field(default_factory=list)
+    rejection_reason: Optional[str] = None
+    updated_epoch: Optional[int] = None
+    created_utc: Optional[str] = None
+    updated_utc: Optional[str] = None
+    expires_utc: Optional[str] = None
+    execution_ticket: Optional[int] = None
+    execution_intent_id: Optional[str] = None
+    execution_error: Optional[str] = None
+
+
+class SignalDetailResponse(SignalItem):
+    source_broker: str = "Deriv.com Limited"
+
+
+class PaginatedSignalsResponse(BaseModel):
+    items: List[SignalItem] = Field(default_factory=list)
+    total: int
+    limit: int
+    offset: int
+    has_more: bool
+
+
+class AlertItem(BaseModel):
+    alert_id: str
+    dedup_key: str
+    category: AlertCategory
+    severity: AlertSeverity
+    source: str
+    symbol: Optional[str] = None
+    signal_id: Optional[str] = None
+    ticket: Optional[int] = None
+    message: str
+    created_epoch: int
+    created_utc: str
+    acknowledged: bool = False
+    acknowledged_epoch: Optional[int] = None
+    acknowledged_utc: Optional[str] = None
+    acknowledged_by: Optional[str] = None
+
+
+class PaginatedAlertsResponse(BaseModel):
+    items: List[AlertItem] = Field(default_factory=list)
+    total: int
+    unread_count: int
+    limit: int
+    offset: int
+    has_more: bool
+
+
+class UnreadAlertCountResponse(BaseModel):
+    unread_count: int
+    critical_unread_count: int
+    timestamp_epoch: int
+
+
+class AcknowledgeAlertRequest(BaseModel):
+    acknowledged_by: str = Field(default="android_operator", min_length=1, max_length=64)
+
+
+class AcknowledgeAlertResponse(BaseModel):
+    success: bool
+    alert: Optional[AlertItem] = None
+    acknowledged_count: int = 0
+    unread_count: int
 
 
 class OrderValidationRequest(BaseModel):
@@ -213,6 +318,11 @@ class OrderValidationResponse(BaseModel):
     estimated_entry: Optional[float] = None
     spread_points: Optional[float] = None
     execution_enabled: bool = False
+    estimated_risk_amount: Optional[float] = None
+    estimated_risk_pct: Optional[float] = None
+    total_open_risk_pct: Optional[float] = None
+    daily_drawdown_pct: Optional[float] = None
+    peak_drawdown_pct: Optional[float] = None
 
 
 class OrderExecuteRequest(OrderValidationRequest):
@@ -232,6 +342,34 @@ class OrderExecuteResponse(BaseModel):
     stop_loss: Optional[float] = None
     take_profit: Optional[float] = None
     comment: str
+    timestamp_epoch: int
+
+
+class ExecutionIntentItem(BaseModel):
+    intent_id: str
+    signal_id: Optional[str] = None
+    symbol: str
+    direction: str
+    volume: float
+    requested_sl: Optional[float] = None
+    requested_tp: Optional[float] = None
+    comment: str
+    status: str
+    retcode: Optional[int] = None
+    ticket: Optional[int] = None
+    deal: Optional[int] = None
+    filled_price: Optional[float] = None
+    created_epoch: int
+    updated_epoch: int
+    reconciled: bool
+    error_message: Optional[str] = None
+
+
+class ReconcileResponse(BaseModel):
+    checked_count: int
+    resolved_count: int
+    remaining_ambiguous: int
+    resolved_intent_ids: List[str] = Field(default_factory=list)
     timestamp_epoch: int
 
 

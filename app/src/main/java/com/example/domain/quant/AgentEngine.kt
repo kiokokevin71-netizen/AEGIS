@@ -374,8 +374,12 @@ object AgentEngine {
         }
         val balance = max(account.balance, 0.01)
         val dailyPnl = account.dailyPnl ?: 0.0
-        val dailyDdPct = if (dailyPnl < 0) (abs(dailyPnl) / balance) * 100.0 else 0.0
-        val peakDdPct = max(dailyDdPct, if (analytics.hasData) (analytics.maxDrawdownUsd / balance) * 100.0 else 0.0)
+        val dailyDdPct = account.bridgeDailyDrawdownPct
+            ?: if (dailyPnl < 0) (abs(dailyPnl) / balance) * 100.0 else 0.0
+        val peakDdPct = account.bridgePeakDrawdownPct
+            ?: max(dailyDdPct, if (analytics.hasData) (analytics.maxDrawdownUsd / balance) * 100.0 else 0.0)
+        val effectiveDailyLimit = account.bridgeMaxDailyDrawdownPct ?: riskConfig.maxDailyDrawdownPct
+        val effectivePeakLimit = account.bridgeMaxPeakDrawdownPct ?: riskConfig.maxPeakDrawdownPct
         val openRiskPct = positions.sumOf { it.riskAllocationPct }
         val activeExposure = positions.sumOf { it.volumeOrStake }
         val activeBaskets = positions.map { it.basketId }.distinct().size
@@ -394,13 +398,13 @@ object AgentEngine {
             breaches++
             vetoReasons.add("LIVE account execution HARD BLOCKED")
         }
-        if (dailyDdPct >= riskConfig.maxDailyDrawdownPct) {
+        if (dailyDdPct >= effectiveDailyLimit) {
             breaches++
-            vetoReasons.add("Daily drawdown limit (${riskConfig.maxDailyDrawdownPct}%) reached")
+            vetoReasons.add("Daily drawdown limit ($effectiveDailyLimit%) reached")
         }
-        if (peakDdPct >= riskConfig.maxPeakDrawdownPct) {
+        if (peakDdPct >= effectivePeakLimit) {
             breaches++
-            vetoReasons.add("Peak drawdown limit (${riskConfig.maxPeakDrawdownPct}%) reached")
+            vetoReasons.add("Peak drawdown limit ($effectivePeakLimit%) reached")
         }
         if (positions.size >= riskConfig.maxConcurrentPositions) {
             vetoReasons.add("Max concurrent positions (${riskConfig.maxConcurrentPositions}) reached")
@@ -433,8 +437,8 @@ object AgentEngine {
         } else null
 
         val circuitTripped = killSwitchActive ||
-            dailyDdPct >= riskConfig.maxDailyDrawdownPct ||
-            peakDdPct >= riskConfig.maxPeakDrawdownPct
+            dailyDdPct >= effectiveDailyLimit ||
+            peakDdPct >= effectivePeakLimit
 
         val status = when {
             circuitTripped -> "CIRCUIT BREAKER"

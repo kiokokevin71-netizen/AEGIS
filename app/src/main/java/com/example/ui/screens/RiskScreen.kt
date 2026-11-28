@@ -38,13 +38,20 @@ import androidx.compose.runtime.remember
 import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
+import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.platform.testTag
+import androidx.compose.ui.semantics.semantics
 import androidx.compose.ui.unit.dp
 import com.example.domain.model.ConnectionStatus
 import com.example.domain.model.ExecutionMode
 import com.example.ui.AegisUiState
 import com.example.ui.components.AegisGlassCard
+import com.example.ui.components.DrawdownAlertSeverity
+import com.example.ui.components.DrawdownTrackerCard
+import com.example.ui.components.DrawdownWarningEvaluator
 import com.example.ui.components.StatusPillBadge
+import com.example.ui.components.drawdownMetricColor
+import com.example.ui.components.rememberAnimatedDrawdownColor
 import com.example.ui.theme.AegisBackground
 import com.example.ui.theme.AegisBorderSubtle
 import com.example.ui.theme.AegisCrimson
@@ -107,7 +114,9 @@ fun RiskScreen(
     }
 
     LazyColumn(
-        modifier = modifier.fillMaxSize(),
+        modifier = modifier
+            .fillMaxSize()
+            .testTag("risk_screen_list"),
         contentPadding = PaddingValues(16.dp),
         verticalArrangement = Arrangement.spacedBy(14.dp)
     ) {
@@ -245,6 +254,17 @@ fun RiskScreen(
                     )
                 }
 
+                val latestDdSample = state.drawdownHistory.lastOrNull()
+                val drawdownAssessment = DrawdownWarningEvaluator.assess(
+                    account = state.account,
+                    riskStatus = risk,
+                    riskConfig = cfg,
+                    currentDailyOverride = latestDdSample?.dailyDrawdownPct,
+                    currentPeakOverride = latestDdSample?.peakDrawdownPct
+                )
+                val dailyDdColor = rememberAnimatedDrawdownColor(drawdownAssessment.daily.severity)
+                val peakDdColor = rememberAnimatedDrawdownColor(drawdownAssessment.peak.severity)
+
                 Spacer(modifier = Modifier.height(12.dp))
                 RiskLimitBar(
                     label = "Total Open Risk (${String.format(Locale.US, "%.2f%%", risk.openRiskPct)} / ${cfg.maxTotalOpenRiskPct}%)",
@@ -252,15 +272,27 @@ fun RiskScreen(
                 )
                 Spacer(modifier = Modifier.height(10.dp))
                 RiskLimitBar(
-                    label = "Daily Drawdown (${String.format(Locale.US, "%.2f%%", risk.dailyDrawdownPct)} / ${cfg.maxDailyDrawdownPct}%)",
-                    progress = (risk.dailyDrawdownPct / cfg.maxDailyDrawdownPct.coerceAtLeast(0.01)).toFloat(),
-                    isDanger = risk.dailyDrawdownPct > cfg.maxDailyDrawdownPct * 0.75
+                    label = "Daily Drawdown (${String.format(Locale.US, "%.2f%%", drawdownAssessment.daily.currentPct)} / ${drawdownAssessment.daily.limitPct}%)",
+                    progress = drawdownAssessment.daily.ratio.toFloat(),
+                    barColor = dailyDdColor,
+                    labelColor = if (drawdownAssessment.daily.severity == DrawdownAlertSeverity.SAFE ||
+                        drawdownAssessment.daily.severity == DrawdownAlertSeverity.DISCONNECTED
+                    ) AegisTextSecondary else dailyDdColor,
+                    modifier = Modifier
+                        .testTag("risk_daily_drawdown_bar")
+                        .semantics { drawdownMetricColor = dailyDdColor }
                 )
                 Spacer(modifier = Modifier.height(10.dp))
                 RiskLimitBar(
-                    label = "Peak Drawdown (${String.format(Locale.US, "%.2f%%", risk.peakDrawdownPct)} / ${cfg.maxPeakDrawdownPct}%)",
-                    progress = (risk.peakDrawdownPct / cfg.maxPeakDrawdownPct.coerceAtLeast(0.01)).toFloat(),
-                    isDanger = risk.peakDrawdownPct > cfg.maxPeakDrawdownPct * 0.75
+                    label = "Peak Drawdown (${String.format(Locale.US, "%.2f%%", drawdownAssessment.peak.currentPct)} / ${drawdownAssessment.peak.limitPct}%)",
+                    progress = drawdownAssessment.peak.ratio.toFloat(),
+                    barColor = peakDdColor,
+                    labelColor = if (drawdownAssessment.peak.severity == DrawdownAlertSeverity.SAFE ||
+                        drawdownAssessment.peak.severity == DrawdownAlertSeverity.DISCONNECTED
+                    ) AegisTextSecondary else peakDdColor,
+                    modifier = Modifier
+                        .testTag("risk_peak_drawdown_bar")
+                        .semantics { drawdownMetricColor = peakDdColor }
                 )
                 Spacer(modifier = Modifier.height(10.dp))
                 Row(
@@ -284,6 +316,16 @@ fun RiskScreen(
                     )
                 }
             }
+        }
+
+        // 2b. Daily & Peak Drawdown Tracker Chart
+        item {
+            DrawdownTrackerCard(
+                account = state.account,
+                riskStatus = risk,
+                riskConfig = cfg,
+                samples = state.drawdownHistory
+            )
         }
 
         // 3. Adaptive Stop-Loss & Profit Protection Engine
@@ -425,16 +467,21 @@ fun RiskScreen(
 private fun RiskLimitBar(
     label: String,
     progress: Float,
-    isDanger: Boolean = false
+    barColor: Color = AegisCyan,
+    labelColor: Color = AegisTextSecondary,
+    modifier: Modifier = Modifier
 ) {
-    Column(verticalArrangement = Arrangement.spacedBy(4.dp)) {
-        Text(text = label, style = MaterialTheme.typography.bodySmall, color = AegisTextSecondary)
+    Column(
+        modifier = modifier,
+        verticalArrangement = Arrangement.spacedBy(4.dp)
+    ) {
+        Text(text = label, style = MaterialTheme.typography.bodySmall, color = labelColor)
         LinearProgressIndicator(
             progress = { progress.coerceIn(0f, 1f) },
             modifier = Modifier
                 .fillMaxWidth()
                 .height(6.dp),
-            color = if (isDanger) AegisCrimson else AegisCyan,
+            color = barColor,
             trackColor = AegisBorderSubtle
         )
     }

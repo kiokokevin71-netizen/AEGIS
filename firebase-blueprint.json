@@ -1,0 +1,122 @@
+{
+  "entities": {
+    "UserProfile": {
+      "title": "UserProfile",
+      "description": "Authenticated AEGIS operator profile.",
+      "type": "object",
+      "properties": {
+        "uid": { "type": "string", "description": "Firebase Auth UID matching path userId" },
+        "email": { "type": "string", "description": "Google account email" },
+        "displayName": { "type": "string", "description": "Google account display name" },
+        "updatedAt": { "type": "string", "format": "date-time" }
+      },
+      "required": ["uid", "updatedAt"]
+    },
+    "SignalRecord": {
+      "title": "SignalRecord",
+      "description": "Authoritative scanner signal synced from the Windows MT5 bridge.",
+      "type": "object",
+      "properties": {
+        "symbol": { "type": "string" },
+        "timeframe": { "type": "string" },
+        "direction": { "type": "string", "enum": ["BUY", "SELL", "HOLD"] },
+        "entryPrice": { "type": "number" },
+        "stopLoss": { "type": "number" },
+        "takeProfit": { "type": "number" },
+        "riskRewardRatio": { "type": "number" },
+        "strategy": { "type": "string" },
+        "confidence": { "type": "number" },
+        "regime": { "type": "string" },
+        "rationale": { "type": "string" },
+        "status": {
+          "type": "string",
+          "enum": ["DETECTED", "VALIDATED", "QUEUED", "EXECUTING", "EXECUTED", "REJECTED", "EXPIRED", "CANCELLED", "UNKNOWN"]
+        },
+        "sourceBroker": { "type": "string" },
+        "ema9": { "type": "number" },
+        "ema21": { "type": "number" },
+        "ema50": { "type": "number" },
+        "rsi14": { "type": "number" },
+        "atr14": { "type": "number" },
+        "spreadPoints": { "type": "number" },
+        "quoteAgeSec": { "type": "integer" },
+        "validationPassed": { "type": "boolean" },
+        "validationReasons": { "type": "array", "items": { "type": "string" } },
+        "rejectionReason": { "type": "string" },
+        "executionTicket": { "type": "integer" },
+        "executionIntentId": { "type": "string" },
+        "executionError": { "type": "string" },
+        "candleEpoch": { "type": "integer" },
+        "createdEpoch": { "type": "integer" },
+        "expiresEpoch": { "type": "integer" },
+        "updatedEpoch": { "type": "integer" },
+        "createdAt": { "type": "string", "format": "date-time" },
+        "updatedAt": { "type": "string", "format": "date-time" }
+      },
+      "required": [
+        "symbol",
+        "timeframe",
+        "direction",
+        "entryPrice",
+        "strategy",
+        "confidence",
+        "regime",
+        "rationale",
+        "status",
+        "sourceBroker",
+        "candleEpoch",
+        "createdEpoch",
+        "expiresEpoch",
+        "updatedEpoch",
+        "createdAt",
+        "updatedAt"
+      ]
+    },
+    "AlertRecord": {
+      "title": "AlertRecord",
+      "description": "Persistent Alert Centre entry synced per user with immutable history.",
+      "type": "object",
+      "properties": {
+        "category": { "type": "string", "enum": ["CRITICAL", "WARNING", "TRADE", "INFO"] },
+        "severity": { "type": "string", "enum": ["CRITICAL", "WARNING", "INFO"] },
+        "source": { "type": "string" },
+        "symbol": { "type": "string" },
+        "signalId": { "type": "string" },
+        "ticket": { "type": "integer" },
+        "message": { "type": "string" },
+        "dedupKey": { "type": "string" },
+        "createdEpoch": { "type": "integer" },
+        "acknowledged": { "type": "boolean" },
+        "acknowledgedEpoch": { "type": "integer" },
+        "acknowledgedBy": { "type": "string" },
+        "createdAt": { "type": "string", "format": "date-time" },
+        "updatedAt": { "type": "string", "format": "date-time" }
+      },
+      "required": [
+        "category",
+        "severity",
+        "source",
+        "message",
+        "dedupKey",
+        "createdEpoch",
+        "acknowledged",
+        "createdAt",
+        "updatedAt"
+      ]
+    }
+  },
+  "firestore": {
+    "/users/{userId}": {
+      "schema": { "$ref": "#/entities/UserProfile" },
+      "description": "User profile document owned by userId."
+    },
+    "/users/{userId}/signals/{signalId}": {
+      "schema": { "$ref": "#/entities/SignalRecord" },
+      "description": "Private persisted MT5 bridge signal history per user."
+    },
+    "/users/{userId}/alerts/{alertId}": {
+      "schema": { "$ref": "#/entities/AlertRecord" },
+      "description": "Private persistent Alert Centre history per user."
+    }
+  }
+}

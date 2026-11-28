@@ -1,5 +1,6 @@
 package com.example.ui.screens
 
+import androidx.compose.animation.AnimatedVisibility
 import androidx.compose.foundation.BorderStroke
 import androidx.compose.foundation.background
 import androidx.compose.foundation.border
@@ -30,6 +31,7 @@ import androidx.compose.material.icons.filled.Shield
 import androidx.compose.material.icons.filled.ShowChart
 import androidx.compose.material.icons.filled.Speed
 import androidx.compose.material.icons.filled.TrendingUp
+import androidx.compose.material.icons.filled.Warning
 import androidx.compose.material3.Button
 import androidx.compose.material3.ButtonDefaults
 import androidx.compose.material3.Icon
@@ -42,39 +44,47 @@ import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
 import androidx.compose.ui.graphics.Color
-import androidx.compose.ui.graphics.vector.ImageVector
 import androidx.compose.ui.platform.testTag
-import androidx.compose.ui.text.font.FontWeight
+import androidx.compose.ui.semantics.semantics
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
 import com.example.domain.model.AgentProposal
 import com.example.domain.model.AiInsightState
+import com.example.domain.model.BridgeConnectionState
 import com.example.domain.model.ConnectionStatus
+import com.example.domain.model.ConnectionType
 import com.example.domain.model.SignalDirection
 import com.example.ui.AegisUiState
 import com.example.ui.components.AegisGlassCard
+import com.example.ui.components.DrawdownAlertSeverity
+import com.example.ui.components.DrawdownOverallAssessment
+import com.example.ui.components.DrawdownTrackerCard
+import com.example.ui.components.DrawdownWarningEvaluator
 import com.example.ui.components.GlobalRiskHourglassGauge
 import com.example.ui.components.GlowingCylindricalBarChart
 import com.example.ui.components.MiniBarsCanvas
 import com.example.ui.components.MiniSparklineCanvas
 import com.example.ui.components.PipelineStagesRow
 import com.example.ui.components.StatusPillBadge
+import com.example.ui.components.drawdownMetricColor
+import com.example.ui.components.rememberAnimatedDrawdownBorder
+import com.example.ui.components.rememberAnimatedDrawdownColor
+import com.example.ui.components.rememberAnimatedDrawdownContainer
+import com.example.util.DateFormatters
 import com.example.util.LiveClockText
 import com.example.ui.theme.AegisBackground
 import com.example.ui.theme.AegisBorderGlow
 import com.example.ui.theme.AegisBorderSubtle
 import com.example.ui.theme.AegisCrimson
+import com.example.ui.theme.AegisCrimsonBg
 import com.example.ui.theme.AegisCyan
 import com.example.ui.theme.AegisEmerald
 import com.example.ui.theme.AegisGold
 import com.example.ui.theme.AegisIceBlue
 import com.example.ui.theme.AegisInsetPanel
-import com.example.ui.theme.AegisPanelElevated
 import com.example.ui.theme.AegisTextMuted
 import com.example.ui.theme.AegisTextPrimary
 import com.example.ui.theme.AegisTextSecondary
-import java.text.SimpleDateFormat
-import java.util.Date
 import java.util.Locale
 import kotlin.math.abs
 
@@ -87,16 +97,27 @@ fun DashboardScreen(
     onTriggerAiBrief: () -> Unit,
     onNavigateToMarkets: () -> Unit,
     onNavigateToRisk: () -> Unit,
+    onReconnect: () -> Unit = {},
     modifier: Modifier = Modifier
 ) {
     val isConnected = state.account.connectionStatus == ConnectionStatus.CONNECTED
     val isConnecting = state.account.connectionStatus == ConnectionStatus.CONNECTING
+    val latestDdSample = state.drawdownHistory.lastOrNull()
+    val drawdownAssessment = DrawdownWarningEvaluator.assess(
+        account = state.account,
+        riskStatus = state.riskStatus,
+        riskConfig = state.config.riskConfig,
+        currentDailyOverride = latestDdSample?.dailyDrawdownPct,
+        currentPeakOverride = latestDdSample?.peakDrawdownPct
+    )
 
     BoxWithConstraints(modifier = modifier.fillMaxSize()) {
         val isWide = maxWidth >= 840.dp
 
         LazyColumn(
-            modifier = Modifier.fillMaxSize(),
+            modifier = Modifier
+                .fillMaxSize()
+                .testTag("dashboard_screen_list"),
             contentPadding = PaddingValues(horizontal = 16.dp, vertical = 14.dp),
             verticalArrangement = Arrangement.spacedBy(14.dp)
         ) {
@@ -111,7 +132,7 @@ fun DashboardScreen(
                         ingestActive = isConnected && state.quote.bid != null,
                         featuresActive = state.quote.atr14 != null,
                         agentsActive = isConnected && !state.config.agentsPaused && state.proposals.isNotEmpty(),
-                        executeArmed = isConnected && state.account.isVirtual && !state.config.paperMode && state.config.demoArmed,
+                        executeArmed = isConnected && state.account.isVirtual && !state.config.killSwitchActive && !state.config.newEntriesStopped && (state.account.executionEnabled || (!state.config.paperMode && state.config.demoArmed)),
                         modifier = Modifier.weight(1f)
                     )
                     Spacer(modifier = Modifier.width(8.dp))
@@ -157,9 +178,43 @@ fun DashboardScreen(
                 }
             }
 
-            // Connection Prompt Banner when Disconnected or Error
+            // Connection Prompt Banner when Disconnected, Reconnecting, Auth Failed, or MT5 Offline
             if (!isConnected) {
                 item {
+                    val isBridgeMode = state.config.connectionType == ConnectionType.AEGIS_BRIDGE
+                    val snap = state.bridgeConnectionSnapshot
+                    val bannerLabel = if (isBridgeMode && state.config.bridgeBaseUrl.isNotBlank()) {
+                        when (snap.state) {
+                            BridgeConnectionState.CONNECTED ->
+                                if (!snap.mt5Connected) "CONNECTED • MT5 DISCONNECTED" else "CONNECTED"
+                            BridgeConnectionState.CONNECTING -> "CONNECTING"
+                            BridgeConnectionState.RECONNECTING -> "RECONNECTING"
+                            BridgeConnectionState.DISCONNECTED -> "DISCONNECTED • NO ACCOUNT DATA"
+                            BridgeConnectionState.AUTHENTICATION_FAILED -> "AUTHENTICATION FAILED"
+                        }
+                    } else {
+                        if (isConnecting) "CONNECTING..." else "DISCONNECTED • NO ACCOUNT DATA"
+                    }
+                    val bannerAccent = if (isBridgeMode && state.config.bridgeBaseUrl.isNotBlank()) {
+                        when (snap.state) {
+                            BridgeConnectionState.CONNECTED -> AegisGold
+                            BridgeConnectionState.CONNECTING,
+                            BridgeConnectionState.RECONNECTING -> AegisGold
+                            BridgeConnectionState.AUTHENTICATION_FAILED,
+                            BridgeConnectionState.DISCONNECTED -> AegisCrimson
+                        }
+                    } else {
+                        if (isConnecting) AegisGold else AegisCrimson
+                    }
+                    val heartbeatText = snap.lastHeartbeatEpochMs?.let {
+                        "Last Heartbeat: ${DateFormatters.formatShortDateTime(it)}"
+                    }
+                    val retryNote = if (snap.state == BridgeConnectionState.RECONNECTING && snap.retryAttempt > 0) {
+                        "Attempt #${snap.retryAttempt}${snap.nextRetryDelaySec?.let { " • next retry ${it}s" } ?: ""}"
+                    } else {
+                        null
+                    }
+
                     AegisGlassCard(
                         highlighted = true,
                         onClick = onOpenConnectSheet,
@@ -167,36 +222,62 @@ fun DashboardScreen(
                             .fillMaxWidth()
                             .testTag("disconnected_banner")
                     ) {
-                        Row(
-                            modifier = Modifier.fillMaxWidth(),
-                            horizontalArrangement = Arrangement.SpaceBetween,
-                            verticalAlignment = Alignment.CenterVertically
-                        ) {
-                            Column(modifier = Modifier.weight(1f)) {
-                                StatusPillBadge(
-                                    text = if (isConnecting) "CONNECTING..." else "DISCONNECTED • NO ACCOUNT DATA",
-                                    accentColor = if (isConnecting) AegisGold else AegisCrimson
-                                )
-                                Spacer(modifier = Modifier.height(8.dp))
+                        Column(modifier = Modifier.fillMaxWidth()) {
+                            StatusPillBadge(
+                                text = bannerLabel,
+                                accentColor = bannerAccent
+                            )
+                            Spacer(modifier = Modifier.height(8.dp))
+                            Text(
+                                text = if (isBridgeMode && state.config.bridgeBaseUrl.isNotBlank() && snap.statusMessage.isNotBlank()) {
+                                    snap.statusMessage
+                                } else {
+                                    state.account.statusMessage
+                                },
+                                style = MaterialTheme.typography.bodyMedium,
+                                color = AegisTextSecondary
+                            )
+                            if (heartbeatText != null || retryNote != null) {
+                                Spacer(modifier = Modifier.height(4.dp))
                                 Text(
-                                    text = state.account.statusMessage,
-                                    style = MaterialTheme.typography.bodyMedium,
-                                    color = AegisTextSecondary
+                                    text = listOfNotNull(heartbeatText, retryNote).joinToString(" • "),
+                                    style = MaterialTheme.typography.labelSmall,
+                                    color = AegisTextMuted,
+                                    modifier = Modifier.testTag("bridge_heartbeat_label")
                                 )
                             }
-                            Spacer(modifier = Modifier.width(10.dp))
-                            Button(
-                                onClick = onOpenConnectSheet,
-                                colors = ButtonDefaults.buttonColors(
-                                    containerColor = AegisCyan,
-                                    contentColor = AegisBackground
-                                ),
-                                shape = RoundedCornerShape(10.dp),
-                                modifier = Modifier
-                                    .height(48.dp)
-                                    .testTag("connect_account_cta")
+                            Spacer(modifier = Modifier.height(10.dp))
+                            Row(
+                                modifier = Modifier.fillMaxWidth(),
+                                horizontalArrangement = Arrangement.spacedBy(8.dp)
                             ) {
-                                Text("Connect", style = MaterialTheme.typography.labelLarge)
+                                if (isBridgeMode && state.config.bridgeBaseUrl.isNotBlank()) {
+                                    OutlinedButton(
+                                        onClick = onReconnect,
+                                        border = BorderStroke(1.dp, AegisCyan),
+                                        shape = RoundedCornerShape(10.dp),
+                                        modifier = Modifier
+                                            .weight(1f)
+                                            .height(48.dp)
+                                            .testTag("bridge_manual_reconnect_button")
+                                    ) {
+                                        Text("Reconnect", color = AegisCyan, style = MaterialTheme.typography.labelLarge)
+                                    }
+                                }
+                                Button(
+                                    onClick = onOpenConnectSheet,
+                                    colors = ButtonDefaults.buttonColors(
+                                        containerColor = AegisCyan,
+                                        contentColor = AegisBackground
+                                    ),
+                                    shape = RoundedCornerShape(10.dp),
+                                    modifier = Modifier
+                                        .weight(1f)
+                                        .height(48.dp)
+                                        .testTag("connect_account_cta")
+                                ) {
+                                    Text("Connect", style = MaterialTheme.typography.labelLarge)
+                                }
                             }
                         }
                     }
@@ -254,6 +335,7 @@ fun DashboardScreen(
                         GlobalRiskExposureCard(
                             state = state,
                             isConnected = isConnected,
+                            drawdownAssessment = drawdownAssessment,
                             onTriggerAiBrief = onTriggerAiBrief,
                             onNavigateToRisk = onNavigateToRisk,
                             modifier = Modifier.weight(1f)
@@ -270,12 +352,23 @@ fun DashboardScreen(
                         GlobalRiskExposureCard(
                             state = state,
                             isConnected = isConnected,
+                            drawdownAssessment = drawdownAssessment,
                             onTriggerAiBrief = onTriggerAiBrief,
                             onNavigateToRisk = onNavigateToRisk,
                             modifier = Modifier.fillMaxWidth()
                         )
                     }
                 }
+            }
+
+            // 3b. Daily & Peak Drawdown Tracker & Visual Warning System
+            item {
+                DrawdownTrackerCard(
+                    account = state.account,
+                    riskStatus = state.riskStatus,
+                    riskConfig = state.config.riskConfig,
+                    samples = state.drawdownHistory
+                )
             }
 
             // 4. Multi-Agent Decision Layer (6 Specialist Agents + Risk Control)
@@ -306,7 +399,7 @@ fun DashboardScreen(
                             text = state.executionMode.label,
                             accentColor = when {
                                 !isConnected -> AegisTextMuted
-                                state.config.demoArmed && !state.config.paperMode -> AegisEmerald
+                                state.account.executionEnabled || (state.config.demoArmed && !state.config.paperMode) -> AegisEmerald
                                 else -> AegisCyan
                             }
                         )
@@ -328,6 +421,7 @@ fun DashboardScreen(
                         RiskControlSummaryCard(
                             state = state,
                             isConnected = isConnected,
+                            drawdownAssessment = drawdownAssessment,
                             onClick = onNavigateToRisk,
                             modifier = Modifier.width(210.dp)
                         )
@@ -587,6 +681,7 @@ private fun DailyPerformanceCard(
 private fun GlobalRiskExposureCard(
     state: AegisUiState,
     isConnected: Boolean,
+    drawdownAssessment: DrawdownOverallAssessment,
     onTriggerAiBrief: () -> Unit,
     onNavigateToRisk: () -> Unit,
     modifier: Modifier = Modifier
@@ -594,6 +689,11 @@ private fun GlobalRiskExposureCard(
     val risk = state.riskStatus
     val maxOpen = state.config.riskConfig.maxTotalOpenRiskPct.coerceAtLeast(0.01)
     val utilRatio = (risk.openRiskPct / maxOpen).toFloat().coerceIn(0.05f, 1f)
+    val dailyDdColor = rememberAnimatedDrawdownColor(drawdownAssessment.daily.severity)
+    val peakDdColor = rememberAnimatedDrawdownColor(drawdownAssessment.peak.severity)
+    val overallDdColor = rememberAnimatedDrawdownColor(drawdownAssessment.overallSeverity)
+    val hasDrawdownAlert = drawdownAssessment.overallSeverity == DrawdownAlertSeverity.APPROACHING ||
+        drawdownAssessment.overallSeverity == DrawdownAlertSeverity.EXCEEDED
 
     AegisGlassCard(highlighted = true, modifier = modifier) {
         Row(
@@ -608,7 +708,7 @@ private fun GlobalRiskExposureCard(
             )
             StatusPillBadge(
                 text = risk.governorStatus,
-                accentColor = if (risk.circuitBreakerTripped) AegisCrimson else if (isConnected) AegisCyan else AegisTextMuted
+                accentColor = if (risk.circuitBreakerTripped || hasDrawdownAlert) AegisCrimson else if (isConnected) AegisEmerald else AegisTextMuted
             )
         }
 
@@ -621,7 +721,7 @@ private fun GlobalRiskExposureCard(
         ) {
             GlobalRiskHourglassGauge(
                 utilizationRatio = if (isConnected) utilRatio else 0.05f,
-                circuitTripped = risk.circuitBreakerTripped,
+                circuitTripped = risk.circuitBreakerTripped || drawdownAssessment.overallSeverity == DrawdownAlertSeverity.EXCEEDED,
                 modifier = Modifier
                     .size(102.dp)
                     .clickable(onClick = onNavigateToRisk)
@@ -629,8 +729,32 @@ private fun GlobalRiskExposureCard(
 
             Column(
                 modifier = Modifier.weight(1f),
-                verticalArrangement = Arrangement.spacedBy(8.dp)
+                verticalArrangement = Arrangement.spacedBy(6.dp)
             ) {
+                RiskMetricLine(
+                    label = "Daily DD",
+                    value = if (isConnected) {
+                        "${String.format(Locale.US, "%.2f%%", drawdownAssessment.daily.currentPct)} / ${String.format(Locale.US, "%.1f%%", drawdownAssessment.daily.limitPct)}"
+                    } else {
+                        "--"
+                    },
+                    valueColor = dailyDdColor,
+                    modifier = Modifier
+                        .testTag("dashboard_daily_drawdown_metric")
+                        .semantics { drawdownMetricColor = dailyDdColor }
+                )
+                RiskMetricLine(
+                    label = "Peak DD",
+                    value = if (isConnected) {
+                        "${String.format(Locale.US, "%.2f%%", drawdownAssessment.peak.currentPct)} / ${String.format(Locale.US, "%.1f%%", drawdownAssessment.peak.limitPct)}"
+                    } else {
+                        "--"
+                    },
+                    valueColor = peakDdColor,
+                    modifier = Modifier
+                        .testTag("dashboard_peak_drawdown_metric")
+                        .semantics { drawdownMetricColor = peakDdColor }
+                )
                 RiskMetricLine(
                     label = "VaR (95%)",
                     value = risk.var95Pct?.let { String.format(Locale.US, "-%.2f%%", it) } ?: "--",
@@ -644,8 +768,40 @@ private fun GlobalRiskExposureCard(
                 RiskMetricLine(
                     label = "MaxDrawdown",
                     value = risk.maxDrawdownUsd?.let { String.format(Locale.US, "$%.2f", it) } ?: "--",
-                    valueColor = AegisTextPrimary
+                    valueColor = overallDdColor,
+                    modifier = Modifier
+                        .testTag("dashboard_max_drawdown_metric")
+                        .semantics { drawdownMetricColor = overallDdColor }
                 )
+            }
+        }
+
+        AnimatedVisibility(visible = drawdownAssessment.warningMessage != null) {
+            Column {
+                Spacer(modifier = Modifier.height(10.dp))
+                Row(
+                    modifier = Modifier
+                        .fillMaxWidth()
+                        .clip(RoundedCornerShape(10.dp))
+                        .background(AegisCrimsonBg.copy(alpha = 0.45f))
+                        .border(1.dp, AegisCrimson.copy(alpha = 0.85f), RoundedCornerShape(10.dp))
+                        .padding(horizontal = 10.dp, vertical = 8.dp)
+                        .testTag("dashboard_drawdown_warning_banner"),
+                    verticalAlignment = Alignment.CenterVertically,
+                    horizontalArrangement = Arrangement.spacedBy(8.dp)
+                ) {
+                    Icon(
+                        imageVector = Icons.Default.Warning,
+                        contentDescription = "Drawdown limit warning",
+                        tint = AegisCrimson,
+                        modifier = Modifier.size(16.dp)
+                    )
+                    Text(
+                        text = drawdownAssessment.warningMessage ?: "",
+                        style = MaterialTheme.typography.labelSmall,
+                        color = AegisCrimson
+                    )
+                }
             }
         }
 
@@ -698,14 +854,42 @@ private fun GlobalRiskExposureCard(
                 style = MaterialTheme.typography.bodySmall,
                 color = AegisCyan
             )
-            if (state.aiInsightState is AiInsightState.Success) {
-                Text(
-                    text = state.aiInsightState.text.take(140) + "...",
-                    style = MaterialTheme.typography.bodySmall,
-                    color = AegisTextSecondary,
-                    maxLines = 2,
-                    overflow = TextOverflow.Ellipsis
-                )
+            when (val ai = state.aiInsightState) {
+                is AiInsightState.Idle -> Unit
+                is AiInsightState.Loading -> {
+                    Text(
+                        text = "Analyzing live telemetry with Gemini...",
+                        style = MaterialTheme.typography.bodySmall,
+                        color = AegisCyan
+                    )
+                }
+                is AiInsightState.Streaming -> {
+                    Text(
+                        text = ai.text.take(140) + if (ai.text.length > 140) "..." else "",
+                        style = MaterialTheme.typography.bodySmall,
+                        color = AegisTextSecondary,
+                        maxLines = 2,
+                        overflow = TextOverflow.Ellipsis
+                    )
+                }
+                is AiInsightState.Success -> {
+                    Text(
+                        text = ai.text.take(140) + if (ai.text.length > 140) "..." else "",
+                        style = MaterialTheme.typography.bodySmall,
+                        color = AegisTextSecondary,
+                        maxLines = 2,
+                        overflow = TextOverflow.Ellipsis
+                    )
+                }
+                is AiInsightState.Error -> {
+                    Text(
+                        text = ai.message,
+                        style = MaterialTheme.typography.bodySmall,
+                        color = AegisCrimson,
+                        maxLines = 3,
+                        overflow = TextOverflow.Ellipsis
+                    )
+                }
             }
         }
     }
@@ -715,10 +899,11 @@ private fun GlobalRiskExposureCard(
 private fun RiskMetricLine(
     label: String,
     value: String,
-    valueColor: Color
+    valueColor: Color,
+    modifier: Modifier = Modifier
 ) {
     Row(
-        modifier = Modifier.fillMaxWidth(),
+        modifier = modifier.fillMaxWidth(),
         horizontalArrangement = Arrangement.SpaceBetween
     ) {
         Text(text = label, style = MaterialTheme.typography.bodySmall, color = AegisTextSecondary)
@@ -795,15 +980,29 @@ private fun AgentDecisionCard(
 private fun RiskControlSummaryCard(
     state: AegisUiState,
     isConnected: Boolean,
+    drawdownAssessment: DrawdownOverallAssessment,
     onClick: () -> Unit,
     modifier: Modifier = Modifier
 ) {
     val risk = state.riskStatus
+    val dailyColor = rememberAnimatedDrawdownColor(drawdownAssessment.daily.severity)
+    val overallBorder = rememberAnimatedDrawdownBorder(drawdownAssessment.overallSeverity)
+    val overallContainer = rememberAnimatedDrawdownContainer(drawdownAssessment.overallSeverity)
+    val hasDrawdownAlert = drawdownAssessment.overallSeverity == DrawdownAlertSeverity.APPROACHING ||
+        drawdownAssessment.overallSeverity == DrawdownAlertSeverity.EXCEEDED
+
     val badgeColor = when {
         !isConnected -> AegisTextMuted
-        risk.circuitBreakerTripped -> AegisCrimson
+        risk.circuitBreakerTripped || hasDrawdownAlert -> AegisCrimson
         risk.vetoReason != null -> AegisGold
         else -> AegisEmerald
+    }
+    val badgeText = when {
+        !isConnected -> "OFFLINE"
+        risk.circuitBreakerTripped -> "TRIPPED"
+        drawdownAssessment.overallSeverity == DrawdownAlertSeverity.EXCEEDED -> "BREACHED"
+        drawdownAssessment.overallSeverity == DrawdownAlertSeverity.APPROACHING -> "DD WARN"
+        else -> "ARMED"
     }
     AegisGlassCard(
         highlighted = true,
@@ -815,9 +1014,9 @@ private fun RiskControlSummaryCard(
             horizontalArrangement = Arrangement.SpaceBetween,
             verticalAlignment = Alignment.CenterVertically
         ) {
-            Icon(Icons.Default.Shield, contentDescription = null, tint = AegisCyan, modifier = Modifier.size(16.dp))
+            Icon(Icons.Default.Shield, contentDescription = null, tint = if (hasDrawdownAlert) AegisCrimson else AegisCyan, modifier = Modifier.size(16.dp))
             StatusPillBadge(
-                text = if (!isConnected) "OFFLINE" else if (risk.circuitBreakerTripped) "TRIPPED" else "ARMED",
+                text = badgeText,
                 accentColor = badgeColor,
                 showDot = false
             )
@@ -830,9 +1029,11 @@ private fun RiskControlSummaryCard(
         )
         Spacer(modifier = Modifier.height(3.dp))
         Text(
-            text = risk.vetoReason ?: "Open Risk ${String.format(Locale.US, "%.2f%%", risk.openRiskPct)} / ${state.config.riskConfig.maxTotalOpenRiskPct}% limit.",
+            text = drawdownAssessment.warningMessage
+                ?: risk.vetoReason
+                ?: "Open Risk ${String.format(Locale.US, "%.2f%%", risk.openRiskPct)} / ${state.config.riskConfig.maxTotalOpenRiskPct}% limit.",
             style = MaterialTheme.typography.bodySmall,
-            color = AegisTextSecondary,
+            color = if (hasDrawdownAlert) AegisCrimson else AegisTextSecondary,
             maxLines = 2,
             overflow = TextOverflow.Ellipsis,
             modifier = Modifier.height(32.dp)
@@ -844,8 +1045,14 @@ private fun RiskControlSummaryCard(
         ) {
             RecessedStatBox(
                 label = "Drawdown",
-                value = if (isConnected) String.format(Locale.US, "%.2f%%", risk.dailyDrawdownPct) else "--",
-                modifier = Modifier.weight(1f)
+                value = if (isConnected) String.format(Locale.US, "%.2f%%", drawdownAssessment.daily.currentPct) else "--",
+                valueColor = dailyColor,
+                borderColor = overallBorder,
+                containerColor = overallContainer,
+                modifier = Modifier
+                    .weight(1f)
+                    .testTag("dashboard_risk_card_drawdown")
+                    .semantics { drawdownMetricColor = dailyColor }
             )
             RecessedStatBox(
                 label = "Breaches",
@@ -860,13 +1067,16 @@ private fun RiskControlSummaryCard(
 private fun RecessedStatBox(
     label: String,
     value: String,
+    valueColor: Color = AegisTextPrimary,
+    borderColor: Color = AegisBorderSubtle,
+    containerColor: Color = AegisInsetPanel,
     modifier: Modifier = Modifier
 ) {
     Column(
         modifier = modifier
             .clip(RoundedCornerShape(10.dp))
-            .background(AegisInsetPanel)
-            .border(1.dp, AegisBorderSubtle, RoundedCornerShape(10.dp))
+            .background(containerColor)
+            .border(1.dp, borderColor, RoundedCornerShape(10.dp))
             .padding(horizontal = 8.dp, vertical = 7.dp)
     ) {
         Text(
@@ -880,7 +1090,7 @@ private fun RecessedStatBox(
         Text(
             text = value,
             style = MaterialTheme.typography.labelMedium,
-            color = AegisTextPrimary,
+            color = valueColor,
             maxLines = 1,
             overflow = TextOverflow.Ellipsis
         )

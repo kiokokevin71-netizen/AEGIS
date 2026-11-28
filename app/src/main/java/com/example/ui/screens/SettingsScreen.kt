@@ -1,10 +1,16 @@
 package com.example.ui.screens
 
+import android.Manifest
 import android.content.Context
 import android.content.Intent
+import android.content.pm.PackageManager
+import android.os.Build
+import androidx.activity.compose.rememberLauncherForActivityResult
+import androidx.activity.result.contract.ActivityResultContracts
 import androidx.compose.foundation.BorderStroke
 import androidx.compose.foundation.background
 import androidx.compose.foundation.border
+import androidx.core.content.ContextCompat
 import androidx.compose.foundation.horizontalScroll
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
@@ -70,6 +76,7 @@ import androidx.compose.ui.text.input.PasswordVisualTransformation
 import androidx.compose.ui.text.input.VisualTransformation
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
+import com.example.domain.model.BridgeConnectionState
 import com.example.domain.model.BridgeOperatingState
 import com.example.domain.model.ConnectionStatus
 import com.example.domain.model.ScannedSignal
@@ -121,6 +128,10 @@ fun SettingsScreen(
     ) -> Unit,
     onScanChartNow: (String) -> ScannedSignal?,
     onFormatSignalShareText: (ScannedSignal) -> String,
+    signedInEmail: String? = null,
+    onSignOut: (() -> Unit)? = null,
+    onReconnectBridge: () -> Unit = {},
+    onToggleBackgroundMonitoring: (Boolean) -> Unit = {},
     modifier: Modifier = Modifier
 ) {
     val context = LocalContext.current
@@ -140,11 +151,26 @@ fun SettingsScreen(
     var showDemoExecConfirm by remember { mutableStateOf(false) }
     var scanFeedback by remember { mutableStateOf<String?>(null) }
 
-    LaunchedEffect(cfg.mt5Login, cfg.mt5Broker, cfg.mt5Server, cfg.bridgeBaseUrl, cfg.signalWebhookUrl) {
+    val notifPermissionLauncher = rememberLauncherForActivityResult(
+        contract = ActivityResultContracts.RequestPermission()
+    ) { _ -> }
+
+    LaunchedEffect(
+        cfg.mt5Login,
+        cfg.mt5Broker,
+        cfg.mt5Server,
+        cfg.mt5Symbol,
+        cfg.mt5LotSize,
+        cfg.bridgeBaseUrl,
+        cfg.bridgeAuthToken,
+        cfg.signalWebhookUrl
+    ) {
         if (mt5Login.isBlank() && cfg.mt5Login.isNotBlank()) mt5Login = cfg.mt5Login
         if (mt5Broker.isBlank() && cfg.mt5Broker.isNotBlank()) mt5Broker = cfg.mt5Broker
         if (mt5Server.isBlank() && cfg.mt5Server.isNotBlank()) mt5Server = cfg.mt5Server
+        if (mt5Symbol.isBlank() && cfg.mt5Symbol.isNotBlank()) mt5Symbol = cfg.mt5Symbol
         if (bridgeUrl.isBlank() && cfg.bridgeBaseUrl.isNotBlank()) bridgeUrl = cfg.bridgeBaseUrl
+        if (bridgeToken.isBlank() && cfg.bridgeAuthToken.isNotBlank()) bridgeToken = cfg.bridgeAuthToken
         if (webhookUrl.isBlank() && cfg.signalWebhookUrl.isNotBlank()) webhookUrl = cfg.signalWebhookUrl
     }
 
@@ -157,7 +183,7 @@ fun SettingsScreen(
             },
             text = {
                 Text(
-                    "Authorizing DEMO_ONLY execution permits the Windows Bridge to submit validated BUY/SELL demo orders on your verified ${acc.brokerName} (${acc.brokerServer}) Demo account (#${acc.loginId}). Live accounts are strictly rejected, and execution automatically disables again on restart or disconnect.",
+                    "Authorizing DEMO_ONLY execution permits the Windows Bridge to submit validated BUY/SELL demo orders on your verified ${acc.brokerName} (${acc.brokerServer}) Demo account (#${acc.loginId}). Live accounts are strictly rejected, and execution automatically disables on broker mismatch, MT5 disconnect, or operator stop.",
                     color = AegisTextSecondary
                 )
             },
@@ -189,13 +215,13 @@ fun SettingsScreen(
         unfocusedLabelColor = AegisTextSecondary
     )
 
-    val bridgeStateColor = when (acc.bridgeState) {
-        BridgeOperatingState.DEMO_EXECUTION_ENABLED -> AegisEmerald
-        BridgeOperatingState.SCANNING, BridgeOperatingState.CONNECTED -> AegisCyan
-        BridgeOperatingState.CONNECTING -> AegisGold
-        BridgeOperatingState.EXECUTION_ERROR -> AegisCrimson
-        BridgeOperatingState.EXECUTION_DISABLED -> AegisGold
-        BridgeOperatingState.DISCONNECTED -> AegisTextMuted
+    val bridgeSnap = state.bridgeConnectionSnapshot
+    val bridgeLinkColor = when (bridgeSnap.state) {
+        BridgeConnectionState.CONNECTED -> if (bridgeSnap.mt5Connected) AegisEmerald else AegisGold
+        BridgeConnectionState.CONNECTING,
+        BridgeConnectionState.RECONNECTING -> AegisGold
+        BridgeConnectionState.AUTHENTICATION_FAILED -> AegisCrimson
+        BridgeConnectionState.DISCONNECTED -> AegisTextMuted
     }
 
     LazyColumn(
@@ -219,6 +245,41 @@ fun SettingsScreen(
                     style = MaterialTheme.typography.bodySmall,
                     color = AegisTextSecondary
                 )
+            }
+        }
+
+        if (!signedInEmail.isNullOrBlank() && onSignOut != null) {
+            item {
+                AegisGlassCard(modifier = Modifier.fillMaxWidth()) {
+                    Row(
+                        modifier = Modifier.fillMaxWidth(),
+                        horizontalArrangement = Arrangement.SpaceBetween,
+                        verticalAlignment = Alignment.CenterVertically
+                    ) {
+                        Column(modifier = Modifier.weight(1f)) {
+                            Text(
+                                text = "Signed-In Operator",
+                                style = MaterialTheme.typography.labelSmall,
+                                color = AegisTextMuted
+                            )
+                            Text(
+                                text = signedInEmail,
+                                style = MaterialTheme.typography.titleSmall,
+                                color = AegisTextPrimary,
+                                maxLines = 1,
+                                overflow = TextOverflow.Ellipsis
+                            )
+                        }
+                        OutlinedButton(
+                            onClick = onSignOut,
+                            border = BorderStroke(1.dp, AegisCrimson.copy(alpha = 0.6f)),
+                            shape = RoundedCornerShape(10.dp),
+                            modifier = Modifier.height(48.dp)
+                        ) {
+                            Text("Sign Out", color = AegisCrimson)
+                        }
+                    }
+                }
             }
         }
 
@@ -247,8 +308,9 @@ fun SettingsScreen(
                         )
                     }
                     StatusPillBadge(
-                        text = acc.bridgeState.label,
-                        accentColor = bridgeStateColor
+                        text = bridgeSnap.state.label,
+                        accentColor = bridgeLinkColor,
+                        modifier = Modifier.testTag("bridge_connection_state_badge")
                     )
                 }
 
@@ -260,11 +322,48 @@ fun SettingsScreen(
                             acc.balance?.let { String.format(Locale.US, "%,.2f", it) } ?: "--"
                         }"
                     } else {
-                        acc.statusMessage
+                        bridgeSnap.statusMessage.ifBlank { acc.statusMessage }
                     },
                     style = MaterialTheme.typography.bodySmall,
-                    color = if (acc.connectionStatus == ConnectionStatus.ERROR) AegisCrimson else AegisTextSecondary
+                    color = if (bridgeSnap.state == BridgeConnectionState.AUTHENTICATION_FAILED || acc.connectionStatus == ConnectionStatus.ERROR) AegisCrimson else AegisTextSecondary
                 )
+
+                Spacer(modifier = Modifier.height(6.dp))
+                Text(
+                    text = buildString {
+                        append("Bridge: ${bridgeSnap.state.label}")
+                        append(" • MT5 Terminal: ${if (bridgeSnap.mt5Connected) "CONNECTED" else "DISCONNECTED"}")
+                        bridgeSnap.lastHeartbeatEpochMs?.let { hb ->
+                            append(" • Last Heartbeat: ${DateFormatters.formatShortDateTime(hb)}")
+                        }
+                        if (bridgeSnap.state == BridgeConnectionState.RECONNECTING && bridgeSnap.retryAttempt > 0) {
+                            append(" • Retry #${bridgeSnap.retryAttempt}")
+                            bridgeSnap.nextRetryDelaySec?.let { sec -> append(" (${sec}s)") }
+                        }
+                    },
+                    style = MaterialTheme.typography.labelSmall,
+                    color = AegisTextMuted,
+                    modifier = Modifier.testTag("bridge_heartbeat_summary")
+                )
+
+                if (cfg.tokenDecryptionError) {
+                    Spacer(modifier = Modifier.height(8.dp))
+                    Box(
+                        modifier = Modifier
+                            .fillMaxWidth()
+                            .clip(RoundedCornerShape(10.dp))
+                            .background(AegisCrimson.copy(alpha = 0.14f))
+                            .border(1.dp, AegisCrimson.copy(alpha = 0.5f), RoundedCornerShape(10.dp))
+                            .padding(10.dp)
+                            .testTag("token_decryption_warning")
+                    ) {
+                        Text(
+                            text = "Keystore decryption failed for a saved token. Re-enter your Bridge Bearer Token (or Deriv API Token) and save again.",
+                            style = MaterialTheme.typography.labelSmall,
+                            color = AegisCrimson
+                        )
+                    }
+                }
 
                 Spacer(modifier = Modifier.height(10.dp))
 
@@ -381,16 +480,35 @@ fun SettingsScreen(
 
                 if (isConnected || cfg.bridgeBaseUrl.isNotBlank()) {
                     Spacer(modifier = Modifier.height(8.dp))
-                    OutlinedButton(
-                        onClick = onDisconnect,
-                        border = BorderStroke(1.dp, AegisCrimson.copy(alpha = 0.5f)),
-                        shape = RoundedCornerShape(10.dp),
-                        modifier = Modifier
-                            .fillMaxWidth()
-                            .height(44.dp)
-                            .testTag("mt5_disconnect_button")
+                    Row(
+                        modifier = Modifier.fillMaxWidth(),
+                        horizontalArrangement = Arrangement.spacedBy(8.dp)
                     ) {
-                        Text("Disconnect & Clear Tokens", color = AegisCrimson)
+                        OutlinedButton(
+                            onClick = onReconnectBridge,
+                            border = BorderStroke(1.dp, AegisCyan),
+                            shape = RoundedCornerShape(10.dp),
+                            modifier = Modifier
+                                .weight(1f)
+                                .height(48.dp)
+                                .testTag("bridge_settings_reconnect_button")
+                        ) {
+                            Text("Reconnect", color = AegisCyan, style = MaterialTheme.typography.labelLarge)
+                        }
+                        OutlinedButton(
+                            onClick = {
+                                bridgeToken = ""
+                                onDisconnect()
+                            },
+                            border = BorderStroke(1.dp, AegisCrimson.copy(alpha = 0.5f)),
+                            shape = RoundedCornerShape(10.dp),
+                            modifier = Modifier
+                                .weight(1f)
+                                .height(48.dp)
+                                .testTag("mt5_disconnect_button")
+                        ) {
+                            Text("Clear & Disconnect", color = AegisCrimson, style = MaterialTheme.typography.labelLarge)
+                        }
                     }
                 }
 
@@ -432,6 +550,59 @@ fun SettingsScreen(
                             )
                         }
                     }
+                }
+            }
+        }
+
+        // 1a. Persistent Background Monitoring Card
+        item {
+            AegisGlassCard(
+                modifier = Modifier
+                    .fillMaxWidth()
+                    .testTag("background_monitor_card")
+            ) {
+                Row(
+                    modifier = Modifier.fillMaxWidth(),
+                    horizontalArrangement = Arrangement.SpaceBetween,
+                    verticalAlignment = Alignment.CenterVertically
+                ) {
+                    Column(modifier = Modifier.weight(1f)) {
+                        Row(
+                            verticalAlignment = Alignment.CenterVertically,
+                            horizontalArrangement = Arrangement.spacedBy(8.dp)
+                        ) {
+                            Icon(Icons.Default.MonitorHeart, contentDescription = null, tint = AegisCyan, modifier = Modifier.size(18.dp))
+                            Text(
+                                text = "Background Bridge Monitoring",
+                                style = MaterialTheme.typography.titleSmall,
+                                color = AegisTextPrimary
+                            )
+                        }
+                        Spacer(modifier = Modifier.height(4.dp))
+                        Text(
+                            text = "Runs a foreground dataSync service notification for continuous health & alert checks across app switches. Android OS Doze and OEM battery rules may still limit background execution.",
+                            style = MaterialTheme.typography.bodySmall,
+                            color = AegisTextSecondary
+                        )
+                    }
+                    Spacer(modifier = Modifier.width(8.dp))
+                    Switch(
+                        checked = cfg.backgroundMonitorEnabled,
+                        onCheckedChange = { enabled ->
+                            if (enabled && Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU) {
+                                val hasPerm = ContextCompat.checkSelfPermission(
+                                    context,
+                                    Manifest.permission.POST_NOTIFICATIONS
+                                ) == PackageManager.PERMISSION_GRANTED
+                                if (!hasPerm) {
+                                    notifPermissionLauncher.launch(Manifest.permission.POST_NOTIFICATIONS)
+                                }
+                            }
+                            onToggleBackgroundMonitoring(enabled)
+                        },
+                        colors = SwitchDefaults.colors(checkedThumbColor = AegisCyan),
+                        modifier = Modifier.testTag("background_monitor_switch")
+                    )
                 }
             }
         }
@@ -653,7 +824,7 @@ fun SettingsScreen(
 
                 Spacer(modifier = Modifier.height(8.dp))
                 Text(
-                    text = "Signal scanning and automated execution are strictly decoupled. Execution starts DISABLED by default on startup/reconnect and rejects all non-demo accounts.",
+                    text = "Auto-scan and DEMO_ONLY auto-execution arm automatically on startup once broker (Deriv.com Limited) and demo status verify. Live/non-demo accounts are strictly rejected.",
                     style = MaterialTheme.typography.bodySmall,
                     color = AegisTextSecondary
                 )

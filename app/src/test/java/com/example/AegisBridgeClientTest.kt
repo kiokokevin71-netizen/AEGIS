@@ -31,6 +31,13 @@ class AegisBridgeClientTest {
     @Volatile private var executionEnabledState = false
     @Volatile private var scanningEnabledState = false
     @Volatile private var delayHealthMs = 0L
+    @Volatile private var forceOrderConflict = false
+    @Volatile private var remainingAmbiguousState = 0
+    @Volatile private var forceAccountUnauthorized = false
+    @Volatile private var accountEquity = 10125.5
+    @Volatile private var accountDailyStart = 10000.0
+    @Volatile private var accountPeakEquity = 10200.0
+    @Volatile private var accountSyncedEpoch = 1764140000L
 
     @Before
     fun setUp() {
@@ -99,7 +106,7 @@ class AegisBridgeClientTest {
         }
 
         server.createContext("/account") { ex ->
-            if (!isAuthorized(ex.requestHeaders.getFirst("Authorization"))) {
+            if (forceAccountUnauthorized || !isAuthorized(ex.requestHeaders.getFirst("Authorization"))) {
                 sendJson(ex, 401, """{"detail":"Unauthorized"}""")
                 return@createContext
             }
@@ -108,6 +115,8 @@ class AegisBridgeClientTest {
                 scanningEnabledState -> "SCANNING"
                 else -> "EXECUTION_DISABLED"
             }
+            val dailyDd = kotlin.math.max(0.0, ((accountDailyStart - accountEquity) / accountDailyStart) * 100.0)
+            val peakDd = kotlin.math.max(0.0, ((accountPeakEquity - accountEquity) / accountPeakEquity) * 100.0)
             val json = """
                 {
                   "connected": true,
@@ -116,7 +125,7 @@ class AegisBridgeClientTest {
                   "server": "Deriv-MT5-Demo01",
                   "currency": "USD",
                   "balance": 10000.0,
-                  "equity": 10125.5,
+                  "equity": $accountEquity,
                   "margin": 140.0,
                   "free_margin": 9985.5,
                   "margin_level": 7232.5,
@@ -131,7 +140,13 @@ class AegisBridgeClientTest {
                   "execution_enabled": $executionEnabledState,
                   "scanning_enabled": $scanningEnabledState,
                   "state_label": "$state",
-                  "synced_epoch": 1764140000
+                  "synced_epoch": $accountSyncedEpoch,
+                  "daily_start_equity": $accountDailyStart,
+                  "peak_equity": $accountPeakEquity,
+                  "daily_drawdown_pct": $dailyDd,
+                  "peak_drawdown_pct": $peakDd,
+                  "max_daily_drawdown_pct": 2.0,
+                  "max_peak_drawdown_pct": 5.0
                 }
             """.trimIndent()
             sendJson(ex, 200, json)
@@ -244,10 +259,26 @@ class AegisBridgeClientTest {
                 sendJson(ex, 400, """{"detail":"Execution is DISABLED by safety policy."}""")
                 return@createContext
             }
+            if (forceOrderConflict) {
+                sendJson(ex, 409, """{"detail":"Signal already claimed or unresolved intent awaiting reconciliation."}""")
+                return@createContext
+            }
             sendJson(
                 ex,
                 200,
                 """{"executed":true,"retcode":10009,"retcode_label":"TRADE_RETCODE_DONE","ticket":77123,"deal":78123,"broker_symbol":"XAUUSD","direction":"BUY","volume":0.01,"filled_price":2701.35,"stop_loss":2694.0,"take_profit":2714.0,"comment":"AEGIS_DEMO","timestamp_epoch":1764140005}"""
+            )
+        }
+
+        server.createContext("/orders/reconcile") { ex ->
+            if (!isAuthorized(ex.requestHeaders.getFirst("Authorization"))) {
+                sendJson(ex, 401, """{"detail":"Unauthorized"}""")
+                return@createContext
+            }
+            sendJson(
+                ex,
+                200,
+                """{"checked_count":1,"resolved_count":1,"remaining_ambiguous":$remainingAmbiguousState,"resolved_intent_ids":["int_abc123"],"timestamp_epoch":1764140010}"""
             )
         }
 
@@ -369,5 +400,63 @@ class AegisBridgeClientTest {
         val stopCtrl = client.stopControl(stopScanning = true, disableExecution = true).getOrThrow()
         assertFalse(stopCtrl.executionEnabled)
         assertEquals(BridgeOperatingState.EXECUTION_DISABLED, stopCtrl.state)
+    }
+
+    @Test
+    fun `reconcileAmbiguousOrders 409 conflicts and account error resets scanning and execution state`() = runBlocking {
+        val client = AegisBridgeClient()
+        assertTrue(client.configure(baseUrl, validToken, "Deriv.com Limited", "", "XAUUSD").isSuccess)
+
+        client.startControl(startScanning = true, authorizeDemoExecution = true, confirmationPhrase = AegisBridgeClient.DEMO_AUTH_PHRASE)
+        assertTrue(client.syncAllOnce().isSuccess)
+        assertTrue(client.account.value.scanningEnabled)
+        assertTrue(client.account.value.executionEnabled)
+
+        forceOrderConflict = true
+        val conflictRes = client.executeDemoOrder("XAUUSD", SignalDirection.BUY, 0.01, 2694.0, 2714.0, signalId = "sig_xau_1")
+        assertTrue(conflictRes.isFailure)
+        assertTrue(conflictRes.exceptionOrNull()?.message?.contains("409") == true)
+
+        remainingAmbiguousState = 0
+        val reconcileRes = client.reconcileAmbiguousOrders()
+        assertEquals(0, reconcileRes.getOrThrow())
+
+        forceAccountUnauthorized = true
+        val failedSync = client.syncAllOnce()
+        assertTrue(failedSync.isFailure)
+        assertEquals(ConnectionStatus.ERROR, client.account.value.connectionStatus)
+        assertFalse(client.account.value.scanningEnabled)
+        assertFalse(client.account.value.executionEnabled)
+        assertEquals(BridgeOperatingState.DISCONNECTED, client.account.value.bridgeState)
+    }
+
+    @Test
+    fun `bridge drawdown telemetry parses limits and tracks history until disconnect`() = runBlocking {
+        val client = AegisBridgeClient()
+        assertTrue(client.configure(baseUrl, validToken, "Deriv.com Limited", "", "XAUUSD").isSuccess)
+
+        accountEquity = 9900.0
+        accountDailyStart = 10000.0
+        accountPeakEquity = 10200.0
+        accountSyncedEpoch = 1764140010L
+        assertTrue(client.syncAllOnce().isSuccess)
+
+        val acc1 = client.account.value
+        assertEquals(10000.0, acc1.dailyStartEquity ?: 0.0, 0.01)
+        assertEquals(10200.0, acc1.peakEquity ?: 0.0, 0.01)
+        assertEquals(1.0, acc1.bridgeDailyDrawdownPct ?: 0.0, 0.01)
+        assertEquals(2.941, acc1.bridgePeakDrawdownPct ?: 0.0, 0.01)
+        assertEquals(2.0, acc1.bridgeMaxDailyDrawdownPct ?: 0.0, 0.01)
+        assertEquals(5.0, acc1.bridgeMaxPeakDrawdownPct ?: 0.0, 0.01)
+        assertEquals(1, client.drawdownHistory.value.size)
+
+        accountEquity = 9850.0
+        accountSyncedEpoch = 1764140015L
+        assertTrue(client.syncAllOnce().isSuccess)
+        assertEquals(2, client.drawdownHistory.value.size)
+        assertEquals(1.5, client.drawdownHistory.value.last().dailyDrawdownPct, 0.01)
+
+        client.disconnect("Operator disconnected")
+        assertTrue(client.drawdownHistory.value.isEmpty())
     }
 }

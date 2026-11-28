@@ -1,37 +1,41 @@
 package com.example.security
 
 import android.content.Context
+import android.os.Build
 import android.security.keystore.KeyGenParameterSpec
 import android.security.keystore.KeyProperties
 import android.util.Base64
 import android.util.Log
 import androidx.datastore.core.DataStore
+import androidx.datastore.preferences.core.PreferenceDataStoreFactory
 import androidx.datastore.preferences.core.Preferences
 import androidx.datastore.preferences.core.booleanPreferencesKey
 import androidx.datastore.preferences.core.doublePreferencesKey
 import androidx.datastore.preferences.core.edit
 import androidx.datastore.preferences.core.intPreferencesKey
 import androidx.datastore.preferences.core.stringPreferencesKey
-import androidx.datastore.preferences.preferencesDataStore
 import com.example.domain.model.ConnectionType
 import com.example.domain.model.RiskConfig
+import kotlinx.coroutines.CoroutineScope
+import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.SupervisorJob
 import kotlinx.coroutines.flow.Flow
 import kotlinx.coroutines.flow.map
+import java.io.File
 import java.nio.charset.StandardCharsets
 import java.security.KeyStore
+import java.util.concurrent.ConcurrentHashMap
 import javax.crypto.Cipher
 import javax.crypto.KeyGenerator
 import javax.crypto.SecretKey
 import javax.crypto.spec.GCMParameterSpec
-
-private val Context.aegisDataStore: DataStore<Preferences> by preferencesDataStore(name = "aegis_secure_prefs")
 
 /**
  * Persisted non-sensitive connection config + AES-256 Keystore-encrypted bridge/API tokens.
  *
  * Security invariants:
  * - MT5 account passwords are NEVER stored in or transmitted from the Android app.
- * - Automated execution is NEVER persisted as enabled across restarts.
+ * - Live (non-demo) execution is strictly blocked; DEMO_ONLY auto-scan and demo execution arm automatically on startup once verified.
  * - Default broker is "Deriv.com Limited"; server is blank unless explicitly configured.
  */
 data class StoredConnectionConfig(
@@ -45,24 +49,45 @@ data class StoredConnectionConfig(
     val mt5Server: String = "",
     val mt5Symbol: String = "XAUUSD",
     val mt5LotSize: Double = 0.01,
-    val chartScannerEnabled: Boolean = false,
+    val chartScannerEnabled: Boolean = true,
     val autoShareSignalsEnabled: Boolean = false,
     val signalWebhookUrl: String = "",
-    val paperMode: Boolean = true,
-    val demoArmed: Boolean = false,
+    val paperMode: Boolean = false,
+    val demoArmed: Boolean = true,
     val agentsPaused: Boolean = false,
     val newEntriesStopped: Boolean = false,
     val killSwitchActive: Boolean = false,
-    val riskConfig: RiskConfig = RiskConfig()
+    val riskConfig: RiskConfig = RiskConfig(),
+    val bridgeSessionActive: Boolean = true,
+    val backgroundMonitorEnabled: Boolean = false,
+    val tokenDecryptionError: Boolean = false
 )
 
-class TokenCryptoStore(private val context: Context) {
+class TokenCryptoStore(context: Context) {
+
+    private val appContext = context.applicationContext
+    private val dataStore: DataStore<Preferences> = getOrCreateDataStore(appContext)
 
     companion object {
         private const val TAG = "TokenCryptoStore"
+        private const val STORE_NAME = "aegis_secure_prefs"
         private const val ANDROID_KEYSTORE = "AndroidKeyStore"
         private const val KEY_ALIAS = "aegis_token_master_key"
         private const val TRANSFORMATION = "AES/GCM/NoPadding"
+
+        private val dataStores = ConcurrentHashMap<String, DataStore<Preferences>>()
+        private val robolectricTestKeys = ConcurrentHashMap<String, SecretKey>()
+
+        private fun getOrCreateDataStore(appContext: Context): DataStore<Preferences> {
+            val targetFile = File(appContext.filesDir, "datastore/$STORE_NAME.preferences_pb")
+            val cacheKey = targetFile.absolutePath
+            return dataStores.getOrPut(cacheKey) {
+                PreferenceDataStoreFactory.create(
+                    scope = CoroutineScope(SupervisorJob() + Dispatchers.IO),
+                    produceFile = { targetFile }
+                )
+            }
+        }
 
         private val KEY_CONNECTION_TYPE = stringPreferencesKey("connection_type")
         private val KEY_DERIV_APP_ID = stringPreferencesKey("deriv_app_id")
@@ -93,9 +118,11 @@ class TokenCryptoStore(private val context: Context) {
         private val KEY_MAX_DAILY_DD = doublePreferencesKey("max_daily_dd_pct")
         private val KEY_MAX_PEAK_DD = doublePreferencesKey("max_peak_dd_pct")
         private val KEY_MAX_SPREAD = doublePreferencesKey("max_spread_points")
+        private val KEY_BRIDGE_SESSION_ACTIVE = booleanPreferencesKey("bridge_session_active")
+        private val KEY_BACKGROUND_MONITOR_ENABLED = booleanPreferencesKey("background_monitor_enabled")
     }
 
-    val configFlow: Flow<StoredConnectionConfig> = context.aegisDataStore.data.map { prefs ->
+    val configFlow: Flow<StoredConnectionConfig> = dataStore.data.map { prefs ->
         val connTypeName = prefs[KEY_CONNECTION_TYPE] ?: ConnectionType.AEGIS_BRIDGE.name
         val connType = runCatching { ConnectionType.valueOf(connTypeName) }
             .getOrDefault(ConnectionType.AEGIS_BRIDGE)
@@ -111,22 +138,25 @@ class TokenCryptoStore(private val context: Context) {
         // Never treat legacy hardcoded "Deriv-Demo" placeholder as an intentional override
         val normalizedServer = if (storedServer == "Deriv-Demo") "" else storedServer
 
+        val (derivTok, derivDecryptErr) = decryptString(prefs[KEY_DERIV_TOKEN_ENC])
+        val (bridgeTok, bridgeDecryptErr) = decryptString(prefs[KEY_BRIDGE_TOKEN_ENC])
+
         StoredConnectionConfig(
             connectionType = connType,
             derivAppId = prefs[KEY_DERIV_APP_ID] ?: "1089",
-            derivApiToken = decryptString(prefs[KEY_DERIV_TOKEN_ENC]),
+            derivApiToken = derivTok,
             bridgeBaseUrl = prefs[KEY_BRIDGE_URL] ?: "",
-            bridgeAuthToken = decryptString(prefs[KEY_BRIDGE_TOKEN_ENC]),
+            bridgeAuthToken = bridgeTok,
             mt5Login = prefs[KEY_MT5_LOGIN] ?: "",
             mt5Broker = normalizedBroker,
             mt5Server = normalizedServer,
             mt5Symbol = prefs[KEY_MT5_SYMBOL] ?: "XAUUSD",
             mt5LotSize = prefs[KEY_MT5_LOT_SIZE] ?: 0.01,
-            chartScannerEnabled = prefs[KEY_CHART_SCANNER] ?: false,
+            chartScannerEnabled = prefs[KEY_CHART_SCANNER] ?: true,
             autoShareSignalsEnabled = prefs[KEY_AUTO_SHARE_SIGNALS] ?: false,
             signalWebhookUrl = prefs[KEY_SIGNAL_WEBHOOK_URL] ?: "",
-            paperMode = prefs[KEY_PAPER_MODE] ?: true,
-            demoArmed = prefs[KEY_DEMO_ARMED] ?: false,
+            paperMode = prefs[KEY_PAPER_MODE] ?: false,
+            demoArmed = prefs[KEY_DEMO_ARMED] ?: true,
             agentsPaused = prefs[KEY_AGENTS_PAUSED] ?: false,
             newEntriesStopped = prefs[KEY_NEW_ENTRIES_STOPPED] ?: false,
             killSwitchActive = prefs[KEY_KILL_SWITCH] ?: false,
@@ -138,12 +168,15 @@ class TokenCryptoStore(private val context: Context) {
                 maxDailyDrawdownPct = prefs[KEY_MAX_DAILY_DD] ?: 2.0,
                 maxPeakDrawdownPct = prefs[KEY_MAX_PEAK_DD] ?: 5.0,
                 maxSpreadPoints = prefs[KEY_MAX_SPREAD] ?: 85.0
-            )
+            ),
+            bridgeSessionActive = prefs[KEY_BRIDGE_SESSION_ACTIVE] ?: true,
+            backgroundMonitorEnabled = prefs[KEY_BACKGROUND_MONITOR_ENABLED] ?: false,
+            tokenDecryptionError = derivDecryptErr || bridgeDecryptErr
         )
     }
 
     suspend fun saveDerivCredentials(appId: String, apiToken: String) {
-        context.aegisDataStore.edit { prefs ->
+        dataStore.edit { prefs ->
             prefs[KEY_CONNECTION_TYPE] = ConnectionType.DERIV_WEBSOCKET.name
             prefs[KEY_DERIV_APP_ID] = appId.trim().ifBlank { "1089" }
             prefs[KEY_DERIV_TOKEN_ENC] = encryptString(apiToken.trim())
@@ -154,12 +187,13 @@ class TokenCryptoStore(private val context: Context) {
     }
 
     suspend fun saveBridgeCredentials(baseUrl: String, authToken: String) {
-        context.aegisDataStore.edit { prefs ->
+        dataStore.edit { prefs ->
             prefs[KEY_CONNECTION_TYPE] = ConnectionType.AEGIS_BRIDGE.name
             prefs[KEY_BRIDGE_URL] = baseUrl.trim().trimEnd('/')
             if (authToken.isNotBlank()) {
                 prefs[KEY_BRIDGE_TOKEN_ENC] = encryptString(authToken.trim())
             }
+            prefs[KEY_BRIDGE_SESSION_ACTIVE] = true
             prefs.remove(KEY_LEGACY_MT5_PASSWORD_ENC)
             prefs.remove(KEY_LEGACY_AUTO_EXECUTE)
             prefs.remove(KEY_LEGACY_ALLOW_LIVE_MT5)
@@ -175,7 +209,7 @@ class TokenCryptoStore(private val context: Context) {
         bridgeBaseUrl: String,
         bridgeAuthToken: String
     ) {
-        context.aegisDataStore.edit { prefs ->
+        dataStore.edit { prefs ->
             prefs[KEY_CONNECTION_TYPE] = ConnectionType.AEGIS_BRIDGE.name
             prefs[KEY_MT5_LOGIN] = login.trim()
             prefs[KEY_MT5_BROKER] = broker.trim().ifBlank { "Deriv.com Limited" }
@@ -186,6 +220,7 @@ class TokenCryptoStore(private val context: Context) {
             if (bridgeAuthToken.isNotBlank()) {
                 prefs[KEY_BRIDGE_TOKEN_ENC] = encryptString(bridgeAuthToken.trim())
             }
+            prefs[KEY_BRIDGE_SESSION_ACTIVE] = true
             // Wipe any legacy password or persisted execution flags
             prefs.remove(KEY_LEGACY_MT5_PASSWORD_ENC)
             prefs.remove(KEY_LEGACY_AUTO_EXECUTE)
@@ -198,7 +233,7 @@ class TokenCryptoStore(private val context: Context) {
         autoShareSignalsEnabled: Boolean? = null,
         signalWebhookUrl: String? = null
     ) {
-        context.aegisDataStore.edit { prefs ->
+        dataStore.edit { prefs ->
             chartScannerEnabled?.let { prefs[KEY_CHART_SCANNER] = it }
             autoShareSignalsEnabled?.let { prefs[KEY_AUTO_SHARE_SIGNALS] = it }
             signalWebhookUrl?.let { prefs[KEY_SIGNAL_WEBHOOK_URL] = it.trim() }
@@ -209,17 +244,30 @@ class TokenCryptoStore(private val context: Context) {
     }
 
     suspend fun clearCredentials() {
-        context.aegisDataStore.edit { prefs ->
+        dataStore.edit { prefs ->
             prefs.remove(KEY_DERIV_TOKEN_ENC)
             prefs.remove(KEY_BRIDGE_TOKEN_ENC)
+            prefs[KEY_BRIDGE_SESSION_ACTIVE] = false
             prefs.remove(KEY_LEGACY_MT5_PASSWORD_ENC)
             prefs.remove(KEY_LEGACY_AUTO_EXECUTE)
             prefs.remove(KEY_LEGACY_ALLOW_LIVE_MT5)
         }
     }
 
+    suspend fun updateBackgroundMonitorEnabled(enabled: Boolean) {
+        dataStore.edit { prefs ->
+            prefs[KEY_BACKGROUND_MONITOR_ENABLED] = enabled
+        }
+    }
+
+    suspend fun updateBridgeSessionActive(active: Boolean) {
+        dataStore.edit { prefs ->
+            prefs[KEY_BRIDGE_SESSION_ACTIVE] = active
+        }
+    }
+
     suspend fun updateExecutionSafety(paperMode: Boolean, demoArmed: Boolean) {
-        context.aegisDataStore.edit { prefs ->
+        dataStore.edit { prefs ->
             prefs[KEY_PAPER_MODE] = paperMode
             prefs[KEY_DEMO_ARMED] = if (paperMode) false else demoArmed
         }
@@ -230,7 +278,7 @@ class TokenCryptoStore(private val context: Context) {
         newEntriesStopped: Boolean? = null,
         killSwitchActive: Boolean? = null
     ) {
-        context.aegisDataStore.edit { prefs ->
+        dataStore.edit { prefs ->
             agentsPaused?.let { prefs[KEY_AGENTS_PAUSED] = it }
             newEntriesStopped?.let { prefs[KEY_NEW_ENTRIES_STOPPED] = it }
             killSwitchActive?.let { prefs[KEY_KILL_SWITCH] = it }
@@ -238,7 +286,7 @@ class TokenCryptoStore(private val context: Context) {
     }
 
     suspend fun updateRiskConfig(config: RiskConfig) {
-        context.aegisDataStore.edit { prefs ->
+        dataStore.edit { prefs ->
             prefs[KEY_RISK_PER_BASKET] = config.riskPerBasketPct
             prefs[KEY_MAX_OPEN_RISK] = config.maxTotalOpenRiskPct
             prefs[KEY_MAX_POSITIONS] = config.maxConcurrentPositions
@@ -250,6 +298,18 @@ class TokenCryptoStore(private val context: Context) {
     }
 
     private fun getOrCreateKey(): SecretKey {
+        if (Build.FINGERPRINT.equals("robolectric", ignoreCase = true)) {
+            return runCatching {
+                val keyStore = KeyStore.getInstance(ANDROID_KEYSTORE).apply { load(null) }
+                keyStore.getKey(KEY_ALIAS, null) as? SecretKey
+            }.getOrNull() ?: run {
+                val scopeKey = "${appContext.filesDir.absolutePath}:$KEY_ALIAS"
+                robolectricTestKeys.getOrPut(scopeKey) {
+                    KeyGenerator.getInstance("AES").apply { init(256) }.generateKey()
+                }
+            }
+        }
+
         val keyStore = KeyStore.getInstance(ANDROID_KEYSTORE).apply { load(null) }
         keyStore.getKey(KEY_ALIAS, null)?.let { return it as SecretKey }
 
@@ -284,8 +344,8 @@ class TokenCryptoStore(private val context: Context) {
         }
     }
 
-    private fun decryptString(cipherText: String?): String {
-        if (cipherText.isNullOrBlank()) return ""
+    private fun decryptString(cipherText: String?): Pair<String, Boolean> {
+        if (cipherText.isNullOrBlank()) return "" to false
         return try {
             val combined = Base64.decode(cipherText, Base64.NO_WRAP)
             val ivSize = combined[0].toInt()
@@ -293,10 +353,10 @@ class TokenCryptoStore(private val context: Context) {
             val encrypted = combined.copyOfRange(1 + ivSize, combined.size)
             val cipher = Cipher.getInstance(TRANSFORMATION)
             cipher.init(Cipher.DECRYPT_MODE, getOrCreateKey(), GCMParameterSpec(128, iv))
-            String(cipher.doFinal(encrypted), StandardCharsets.UTF_8)
+            String(cipher.doFinal(encrypted), StandardCharsets.UTF_8) to false
         } catch (e: Exception) {
-            Log.e(TAG, "Decryption failed", e)
-            ""
+            Log.e(TAG, "Decryption failed for stored token", e)
+            "" to true
         }
     }
 }

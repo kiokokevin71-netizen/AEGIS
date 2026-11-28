@@ -25,6 +25,11 @@ object DateFormatters {
     private val shortDateTimeFmt = ThreadLocal.withInitial { SimpleDateFormat("MMM dd, HH:mm:ss", Locale.US) }
     private val closedTradeFmt = ThreadLocal.withInitial { SimpleDateFormat("MMM dd, yyyy • HH:mm:ss", Locale.US) }
     private val timeOnlyFmt = ThreadLocal.withInitial { SimpleDateFormat("HH:mm:ss", Locale.US) }
+    private val utcDateTimeFmt = ThreadLocal.withInitial {
+        SimpleDateFormat("yyyy-MM-dd HH:mm:ss 'UTC'", Locale.US).apply {
+            timeZone = java.util.TimeZone.getTimeZone("UTC")
+        }
+    }
 
     fun formatDayKey(epochMs: Long): String = dayKeyFmt.get()!!.format(Date(epochMs))
     fun formatShortDay(epochMs: Long): String = shortDayFmt.get()!!.format(Date(epochMs))
@@ -33,6 +38,7 @@ object DateFormatters {
     fun formatShortDateTime(epochMs: Long): String = shortDateTimeFmt.get()!!.format(Date(epochMs))
     fun formatClosedTrade(epochMs: Long): String = closedTradeFmt.get()!!.format(Date(epochMs))
     fun formatTimeOnly(epochMs: Long): String = timeOnlyFmt.get()!!.format(Date(epochMs))
+    fun formatUtcDateTime(epochMs: Long): String = utcDateTimeFmt.get()!!.format(Date(epochMs))
 }
 
 @Composable

@@ -36,10 +36,14 @@ def _make_trending_candles(count: int = 120, now: Optional[int] = None, bullish:
     start_ts = base_now - (count * 60)
     candles: List[CandleSnapshot] = []
     price = 2600.0 if bullish else 2700.0
+    sign = 1.0 if bullish else -1.0
     for i in range(count):
-        step = 0.8 if bullish else -0.8
-        if i > count - 5:
-            step = 2.2 if bullish else -2.2
+        if i >= count - 2:
+            step = 1.2 * sign
+        elif i % 3 == 1:
+            step = -0.85 * sign
+        else:
+            step = 1.05 * sign
         o = price
         c = price + step
         h = max(o, c) + 0.6
@@ -581,7 +585,8 @@ def test_signal_scanning_does_not_execute_when_execution_disabled():
         assert sigs.status_code == 200
         items = sigs.json()
         assert len(items) >= 1
-        assert all(s["execution_status"] == "SCAN_ONLY" for s in items)
+        assert all(s["status"] in ("DETECTED", "VALIDATED") for s in items)
+        assert all(s["execution_status"] in ("DETECTED", "VALIDATED") for s in items)
         assert len(gw.sent_orders) == 0
 
         # Direct execution attempt must fail while execution is disabled
@@ -660,3 +665,306 @@ def test_authorized_demo_execution_duplicate_protection_and_connection_loss_reco
         h_rec = client.get("/health").json()
         assert h_rec["mt5_connected"] is True
         assert h_rec["execution_enabled"] is False
+
+
+def test_signal_claiming_concurrency_expiry_and_restart_dedup():
+    import concurrent.futures
+
+    tmp_dir = tempfile.mkdtemp(prefix="aegis_claim_test_")
+    db_path = os.path.join(tmp_dir, "claim.db")
+    settings = BridgeSettings(
+        bridge_token="super-secret-bridge-token-1234",
+        expected_broker="Deriv.com Limited",
+        execution_enabled_default=False,
+        scanning_enabled_default=False,
+        max_risk_per_trade_pct=1.0,
+        max_total_open_risk_pct=3.0,
+        db_path=db_path,
+    )
+    gw = FakeMT5Gateway()
+    db = BridgeDatabase(db_path)
+    app = create_app(settings=settings, gateway=gw, db=db)
+
+    with TestClient(app) as client:
+        client.post(
+            "/control/start",
+            headers=AUTH_HEADER,
+            json={"start_scanning": True, "authorize_demo_execution": True, "confirmation_phrase": DEMO_AUTH_PHRASE},
+        )
+        sigs = client.get("/signals", headers=AUTH_HEADER).json()
+        assert len(sigs) >= 1
+        target_sig = sigs[0]
+        assert target_sig["status"] in ("DETECTED", "VALIDATED")
+
+        # Save an already-expired signal and ensure execution rejects it
+        now = int(time.time())
+        expired_sig = dict(target_sig)
+        expired_sig["signal_id"] = "XAUUSD:M1:BUY:expired_1"
+        expired_sig["created_epoch"] = now - 500
+        expired_sig["expires_epoch"] = now - 10
+        assert db.save_signal(expired_sig) is True
+        exp_resp = client.post(
+            "/orders/execute",
+            headers=AUTH_HEADER,
+            json={
+                "symbol": "XAUUSD",
+                "direction": "BUY",
+                "volume": 0.01,
+                "stop_loss": 2692.0,
+                "take_profit": 2718.0,
+                "signal_id": expired_sig["signal_id"],
+            },
+        )
+        assert exp_resp.status_code == 409
+        assert "expired" in exp_resp.json()["detail"].lower()
+
+        # Concurrent claim race on fresh signal -> exactly 1 thread wins
+        with concurrent.futures.ThreadPoolExecutor(max_workers=6) as pool:
+            results = list(
+                pool.map(
+                    lambda idx: db.claim_signal(target_sig["signal_id"], f"worker_{idx}", now_epoch=now)[0],
+                    range(6),
+                )
+            )
+        assert results.count("CLAIMED") == 1
+        assert len([r for r in results if r != "CLAIMED"]) == 5
+
+    # Simulate restart on same SQLite DB: execution_enabled=False & seen signal keys preserved
+    db2 = BridgeDatabase(db_path)
+    app2 = create_app(settings=settings, gateway=gw, db=db2)
+    with TestClient(app2) as client2:
+        assert client2.get("/health").json()["execution_enabled"] is False
+        assert db2.save_signal(target_sig) is False
+        assert target_sig["signal_id"] in app2.state.runtime.scanner._seen_signal_keys
+
+
+def test_monetary_risk_drawdown_limits_and_strict_login_verification():
+    tmp_dir = tempfile.mkdtemp(prefix="aegis_risk_test_")
+    db_path = os.path.join(tmp_dir, "risk.db")
+    settings = BridgeSettings(
+        bridge_token="super-secret-bridge-token-1234",
+        expected_broker="Deriv.com Limited",
+        mt5_login=40192831,
+        max_risk_per_trade_pct=0.50,
+        max_total_open_risk_pct=1.00,
+        max_daily_drawdown_pct=2.0,
+        max_peak_drawdown_pct=5.0,
+        db_path=db_path,
+    )
+    gw = FakeMT5Gateway()
+    db = BridgeDatabase(db_path)
+    app = create_app(settings=settings, gateway=gw, db=db)
+
+    with TestClient(app) as client:
+        # 1. Excessive monetary risk per trade (0.05 lot * $20 SL = $100 -> ~1.0% > 0.50%)
+        v1 = client.post(
+            "/orders/validate",
+            headers=AUTH_HEADER,
+            json={"symbol": "XAUUSD", "direction": "BUY", "volume": 0.05, "stop_loss": 2682.25},
+        ).json()
+        assert v1["valid"] is False
+        assert any("monetary risk" in r.lower() for r in v1["reasons"])
+
+        # 2. Simulate daily drawdown breach (equity falls from 10042.5 to 9700.0 -> ~3.4% > 2.0%)
+        gw.account.equity = 9700.0
+        acc_dd = client.get("/account", headers=AUTH_HEADER).json()
+        assert acc_dd["daily_start_equity"] == 10042.5
+        assert acc_dd["peak_equity"] == 10042.5
+        assert acc_dd["daily_drawdown_pct"] > 3.0
+        assert acc_dd["peak_drawdown_pct"] > 3.0
+        assert acc_dd["max_daily_drawdown_pct"] == 2.0
+        assert acc_dd["max_peak_drawdown_pct"] == 5.0
+
+        v2 = client.post(
+            "/orders/validate",
+            headers=AUTH_HEADER,
+            json={"symbol": "XAUUSD", "direction": "BUY", "volume": 0.01, "stop_loss": 2699.0},
+        ).json()
+        assert v2["valid"] is False
+        assert any("daily drawdown" in r.lower() for r in v2["reasons"])
+
+        # 3. Login mismatch blocks execution authorization
+        gw.account.equity = 10042.5
+        gw.account.login = 99999999
+        ctrl = client.post(
+            "/control/start",
+            headers=AUTH_HEADER,
+            json={"start_scanning": True, "authorize_demo_execution": True, "confirmation_phrase": DEMO_AUTH_PHRASE},
+        )
+        assert ctrl.status_code == 403
+        assert "Login mismatch" in ctrl.json()["detail"]
+
+
+def test_ambiguous_execution_blocks_retry_until_reconciled():
+    class AmbiguousGateway(FakeMT5Gateway):
+        def __init__(self) -> None:
+            super().__init__()
+            self.fill_silently_on_send = True
+
+        def send_market_order(self, broker_symbol, direction, volume, price, sl, tp, comment):
+            if self.fill_silently_on_send:
+                # Broker actually filled position, but IPC timed out / returned ambiguous retcode
+                ticket = self.next_ticket
+                self.next_ticket += 1
+                self.positions.append(
+                    PositionSnapshot(
+                        ticket=ticket,
+                        symbol=broker_symbol,
+                        direction=direction,
+                        volume=volume,
+                        entry_price=price,
+                        current_price=price,
+                        sl=sl,
+                        tp=tp,
+                        profit=0.0,
+                        swap=0.0,
+                        open_time=int(time.time()),
+                        magic=202611,
+                        comment=comment,
+                    )
+                )
+                return ExecutionResult(False, 10012, "RETCODE_10012_AMBIGUOUS", ticket, None, None, "Timeout", ambiguous=True)
+            return super().send_market_order(broker_symbol, direction, volume, price, sl, tp, comment)
+
+    tmp_dir = tempfile.mkdtemp(prefix="aegis_reconcile_test_")
+    db_path = os.path.join(tmp_dir, "reconcile.db")
+    settings = BridgeSettings(
+        bridge_token="super-secret-bridge-token-1234",
+        expected_broker="Deriv.com Limited",
+        reconcile_grace_sec=1,
+        db_path=db_path,
+    )
+    gw = AmbiguousGateway()
+    db = BridgeDatabase(db_path)
+    app = create_app(settings=settings, gateway=gw, db=db)
+
+    with TestClient(app) as client:
+        client.post(
+            "/control/start",
+            headers=AUTH_HEADER,
+            json={"start_scanning": True, "authorize_demo_execution": True, "confirmation_phrase": DEMO_AUTH_PHRASE},
+        )
+        res = client.post(
+            "/orders/execute",
+            headers=AUTH_HEADER,
+            json={"symbol": "XAUUSD", "direction": "BUY", "volume": 0.01, "stop_loss": 2694.0, "take_profit": 2714.0},
+        )
+        # Auto-reconciliation matched the live position created during timeout
+        assert res.status_code == 200
+        assert res.json()["executed"] is True
+        assert res.json()["retcode_label"] == "RECONCILED_FILLED"
+        intents = client.get("/orders/intents", headers=AUTH_HEADER).json()
+        assert intents[0]["status"] == "RECONCILED_FILLED"
+        assert intents[0]["reconciled"] is True
+
+
+def test_signals_detail_alerts_lifecycle_and_ws_auth():
+    class AmbiguousFailGateway(FakeMT5Gateway):
+        def send_market_order(self, broker_symbol, direction, volume, price, sl, tp, comment):
+            return ExecutionResult(False, 10012, "RETCODE_10012_AMBIGUOUS", None, None, None, "IPC timeout", ambiguous=True)
+
+    tmp_dir = tempfile.mkdtemp(prefix="aegis_alerts_test_")
+    db_path = os.path.join(tmp_dir, "alerts.db")
+    settings = BridgeSettings(
+        bridge_token="super-secret-bridge-token-1234",
+        expected_broker="Deriv.com Limited",
+        reconcile_grace_sec=300,
+        db_path=db_path,
+    )
+    gw = AmbiguousFailGateway()
+    db = BridgeDatabase(db_path)
+    app = create_app(settings=settings, gateway=gw, db=db)
+
+    with TestClient(app) as client:
+        # Unauthenticated requests to signals/alerts fail
+        assert client.get("/signals/history").status_code == 401
+        assert client.get("/alerts").status_code == 401
+        assert client.get("/alerts/unread-count").status_code == 401
+
+        # Signal scan populates detail indicators and canonical VALIDATED status
+        client.post("/control/start", headers=AUTH_HEADER, json={"start_scanning": True, "authorize_demo_execution": False})
+        hist = client.get("/signals/history", headers=AUTH_HEADER).json()
+        assert hist["total"] >= 1
+        sig_id = hist["items"][0]["signal_id"]
+        detail = client.get(f"/signals/{sig_id}", headers=AUTH_HEADER).json()
+        assert detail["ema9"] is not None
+        assert detail["rsi14"] is not None
+        assert detail["atr14"] is not None
+
+        # Authorize demo execution and trigger ambiguous response -> CRITICAL alert
+        client.post(
+            "/control/start",
+            headers=AUTH_HEADER,
+            json={"start_scanning": True, "authorize_demo_execution": True, "confirmation_phrase": DEMO_AUTH_PHRASE},
+        )
+        res = client.post(
+            "/orders/execute",
+            headers=AUTH_HEADER,
+            json={"symbol": "XAUUSD", "direction": "BUY", "volume": 0.01, "stop_loss": 2694.0, "take_profit": 2714.0},
+        )
+        assert res.status_code == 409
+
+        # Simulate MT5 disconnect across multiple monitor ticks -> single CRITICAL disconnect alert
+        gw.terminal.connected = False
+        gw.terminal.last_error = "Terminal link lost"
+        app.state.runtime.evaluate_telemetry_alerts()
+        app.state.runtime.evaluate_telemetry_alerts()
+
+        alerts_resp = client.get("/alerts", headers=AUTH_HEADER).json()
+        crit_msgs = [a for a in alerts_resp["items"] if a["severity"] == "CRITICAL"]
+        assert any("ambiguous" in a["message"].lower() for a in crit_msgs)
+        disc_alerts = [a for a in crit_msgs if "disconnected" in a["message"].lower()]
+        assert len(disc_alerts) == 1
+
+        # Acknowledge preserves history
+        target_id = disc_alerts[0]["alert_id"]
+        ack_res = client.post(f"/alerts/{target_id}/acknowledge", headers=AUTH_HEADER).json()
+        assert ack_res["success"] is True
+        assert ack_res["alert"]["acknowledged"] is True
+        after_ack = client.get("/alerts", headers=AUTH_HEADER).json()
+        assert any(a["alert_id"] == target_id and a["acknowledged"] is True for a in after_ack["items"])
+
+        # Authenticated WebSocket connects and sends snapshot; unauthenticated WS fails
+        with client.websocket_connect("/ws/stream", headers=AUTH_HEADER) as ws:
+            hello = ws.receive_json()
+            assert hello["type"] == "connected"
+
+
+def test_bridge_default_settings_auto_enable_scan_and_demo_execution_on_startup():
+    tmp_dir = tempfile.mkdtemp(prefix="aegis_autostart_test_")
+    db_path = os.path.join(tmp_dir, "autostart.db")
+    settings = BridgeSettings(
+        bridge_token="super-secret-bridge-token-1234",
+        expected_broker="Deriv.com Limited",
+        scan_interval_sec=60.0,
+        db_path=db_path,
+    )
+    gw = FakeMT5Gateway()
+    db = BridgeDatabase(db_path)
+    app = create_app(settings=settings, gateway=gw, db=db)
+
+    with TestClient(app) as client:
+        health = client.get("/health").json()
+        assert health["scanning_enabled"] is True
+        assert health["execution_enabled"] is True
+        assert health["state_label"] == "DEMO_EXECUTION_ENABLED"
+
+    # Live (REAL) account MUST still reject auto-execution on startup
+    gw_live = FakeMT5Gateway()
+    gw_live.account.trade_mode = "REAL"
+    db_live_path = os.path.join(tmp_dir, "autostart_live.db")
+    settings_live = BridgeSettings(
+        bridge_token="super-secret-bridge-token-1234",
+        expected_broker="Deriv.com Limited",
+        scan_interval_sec=60.0,
+        db_path=db_live_path,
+    )
+    app_live = create_app(settings=settings_live, gateway=gw_live, db=BridgeDatabase(db_live_path))
+    with TestClient(app_live) as client_live:
+        h_live = client_live.get("/health").json()
+        assert h_live["scanning_enabled"] is True
+        assert h_live["execution_enabled"] is False
+        assert h_live["is_demo_account"] is False
+
+
+

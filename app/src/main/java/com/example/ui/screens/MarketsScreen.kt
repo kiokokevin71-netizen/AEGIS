@@ -12,6 +12,7 @@ import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.size
 import androidx.compose.foundation.layout.width
 import androidx.compose.foundation.lazy.LazyColumn
+import androidx.compose.foundation.lazy.rememberLazyListState
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.filled.AutoAwesome
@@ -24,6 +25,7 @@ import androidx.compose.material3.Icon
 import androidx.compose.material3.MaterialTheme
 import androidx.compose.material3.Text
 import androidx.compose.runtime.Composable
+import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.platform.testTag
@@ -62,7 +64,15 @@ fun MarketsScreen(
         else -> quote.m1Candles
     }
 
+    val listState = rememberLazyListState()
+    LaunchedEffect(state.aiInsightState) {
+        if (state.aiInsightState is AiInsightState.Loading) {
+            listState.animateScrollToItem(2)
+        }
+    }
+
     LazyColumn(
+        state = listState,
         modifier = modifier.fillMaxSize(),
         contentPadding = PaddingValues(16.dp),
         verticalArrangement = Arrangement.spacedBy(14.dp)
@@ -256,9 +266,10 @@ fun MarketsScreen(
                     }
                     is AiInsightState.Error -> {
                         Text(
-                            text = "AI Error: ${ai.message}",
+                            text = ai.message,
                             style = MaterialTheme.typography.bodyMedium,
-                            color = AegisCrimson
+                            color = AegisCrimson,
+                            modifier = Modifier.testTag("ai_error_message")
                         )
                     }
                 }
@@ -279,7 +290,14 @@ fun MarketsScreen(
                 ) {
                     Icon(Icons.Default.AutoAwesome, contentDescription = null, modifier = Modifier.size(18.dp))
                     Spacer(modifier = Modifier.width(8.dp))
-                    Text("Analyze Live Market & Account", style = MaterialTheme.typography.titleSmall)
+                    Text(
+                        text = if (state.aiInsightState is AiInsightState.Error) {
+                            "Retry Gemini Analysis"
+                        } else {
+                            "Analyze Live Market & Account"
+                        },
+                        style = MaterialTheme.typography.titleSmall
+                    )
                 }
             }
         }

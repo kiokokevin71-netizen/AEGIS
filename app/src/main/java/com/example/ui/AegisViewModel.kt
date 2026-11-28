@@ -2,19 +2,28 @@ package com.example.ui
 
 import android.app.Application
 import androidx.lifecycle.AndroidViewModel
+import androidx.lifecycle.ViewModel
+import androidx.lifecycle.ViewModelProvider
 import androidx.lifecycle.viewModelScope
+import com.example.data.remote.AuthRepository
+import com.example.data.remote.FirestoreSyncRepository
 import com.example.data.repository.AegisRepository
 import com.example.domain.model.AccountTelemetry
 import com.example.domain.model.AdaptiveStopTelemetry
+import com.example.domain.model.AegisAlert
 import com.example.domain.model.AgentProposal
 import com.example.domain.model.AiInsightState
+import com.example.domain.model.AlertDateFilter
+import com.example.domain.model.AlertsFilterState
 import com.example.domain.model.AnalyticsSummary
 import com.example.domain.model.BacktestReport
 import com.example.domain.model.BridgeConnectionCheckResult
+import com.example.domain.model.BridgeConnectionSnapshot
 import com.example.domain.model.BridgeDiagnostics
 import com.example.domain.model.ClosedTrade
 import com.example.domain.model.CoordinatorDecision
 import com.example.domain.model.DailyPerformanceBucket
+import com.example.domain.model.DrawdownSample
 import com.example.domain.model.ExecutionMode
 import com.example.domain.model.JournalEntry
 import com.example.domain.model.MarketQuote
@@ -23,6 +32,8 @@ import com.example.domain.model.PendingOrder
 import com.example.domain.model.RiskConfig
 import com.example.domain.model.RiskStatus
 import com.example.domain.model.ScannedSignal
+import com.example.domain.model.SignalsFilterState
+import com.example.domain.model.StreamConnectionState
 import com.example.security.StoredConnectionConfig
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.SharingStarted
@@ -30,6 +41,8 @@ import kotlinx.coroutines.flow.StateFlow
 import kotlinx.coroutines.flow.combine
 import kotlinx.coroutines.flow.stateIn
 import kotlinx.coroutines.launch
+import java.time.Instant
+import java.time.ZoneOffset
 
 data class AegisUiState(
     val config: StoredConnectionConfig = StoredConnectionConfig(),
@@ -44,7 +57,20 @@ data class AegisUiState(
     val pendingOrders: List<PendingOrder> = emptyList(),
     val closedTrades: List<ClosedTrade> = emptyList(),
     val scannedSignals: List<ScannedSignal> = emptyList(),
+    val filteredSignals: List<ScannedSignal> = emptyList(),
+    val signalsFilter: SignalsFilterState = SignalsFilterState(),
+    val selectedSignalDetail: ScannedSignal? = null,
+    val alerts: List<AegisAlert> = emptyList(),
+    val filteredAlerts: List<AegisAlert> = emptyList(),
+    val alertsFilter: AlertsFilterState = AlertsFilterState(),
+    val unreadAlertCount: Int = 0,
+    val criticalUnreadAlertCount: Int = 0,
+    val streamState: StreamConnectionState = StreamConnectionState.DISCONNECTED,
+    val isLoadingSignalsAlerts: Boolean = false,
+    val signalsAlertsError: String? = null,
+    val drawdownHistory: List<DrawdownSample> = emptyList(),
     val bridgeDiagnostics: BridgeDiagnostics? = null,
+    val bridgeConnectionSnapshot: BridgeConnectionSnapshot = BridgeConnectionSnapshot(),
     val connectionCheckResult: BridgeConnectionCheckResult? = null,
     val isTestingConnection: Boolean = false,
     val controlFeedback: String? = null,
@@ -58,14 +84,29 @@ data class AegisUiState(
     val searchQuery: String = ""
 )
 
-class AegisViewModel(application: Application) : AndroidViewModel(application) {
+class AegisViewModel @JvmOverloads constructor(
+    application: Application,
+    private val authRepository: AuthRepository? = null,
+    firestoreSync: FirestoreSyncRepository? = null,
+    activeUid: String? = null
+) : AndroidViewModel(application) {
 
-    private val repository = AegisRepository(application)
+    private val repository = AegisRepository(
+        context = application,
+        firestoreSync = firestoreSync,
+        initialUid = activeUid
+    )
 
     private val _selectedDayKey = MutableStateFlow<String?>(null)
     private val _selectedTimeframe = MutableStateFlow("M1")
     private val _searchQuery = MutableStateFlow("")
     private val _controlFeedback = MutableStateFlow<String?>(null)
+    private val _signalsFilter = MutableStateFlow(SignalsFilterState())
+    private val _alertsFilter = MutableStateFlow(AlertsFilterState())
+    private val _selectedSignalId = MutableStateFlow<String?>(null)
+    private val _fetchedSignalDetail = MutableStateFlow<ScannedSignal?>(null)
+    private val _isLoadingSignalsAlerts = MutableStateFlow(false)
+    private val _signalsAlertsError = MutableStateFlow<String?>(null)
 
     private val coreMarketFlow = combine(
         repository.storedConfig,
@@ -107,11 +148,21 @@ class AegisViewModel(application: Application) : AndroidViewModel(application) {
 
     private val bridgeStatusFlow = combine(
         repository.bridgeDiagnostics,
+        repository.bridgeConnectionSnapshot,
         repository.connectionCheckResult,
         repository.isTestingConnection,
-        _controlFeedback
-    ) { diag, check, testing, feedback ->
-        BridgeBundle(diag, check, testing, feedback)
+        _controlFeedback,
+        repository.drawdownHistory
+    ) { arr ->
+        @Suppress("UNCHECKED_CAST")
+        BridgeBundle(
+            diagnostics = arr[0] as BridgeDiagnostics?,
+            connectionSnapshot = arr[1] as BridgeConnectionSnapshot,
+            checkResult = arr[2] as BridgeConnectionCheckResult?,
+            isTesting = arr[3] as Boolean,
+            controlFeedback = arr[4] as String?,
+            drawdownHistory = arr[5] as List<DrawdownSample>
+        )
     }
 
     private val metaFlow = combine(
@@ -135,13 +186,47 @@ class AegisViewModel(application: Application) : AndroidViewModel(application) {
         )
     }
 
+    private val signalsAlertsFlow = combine(
+        _signalsFilter,
+        _selectedSignalId,
+        _fetchedSignalDetail,
+        repository.alerts,
+        _alertsFilter,
+        repository.unreadAlertCount,
+        repository.criticalUnreadAlertCount,
+        repository.streamState,
+        _isLoadingSignalsAlerts,
+        _signalsAlertsError
+    ) { arr ->
+        @Suppress("UNCHECKED_CAST")
+        SignalsAlertsBundle(
+            signalsFilter = arr[0] as SignalsFilterState,
+            selectedSignalId = arr[1] as String?,
+            fetchedDetail = arr[2] as ScannedSignal?,
+            alerts = arr[3] as List<AegisAlert>,
+            alertsFilter = arr[4] as AlertsFilterState,
+            unreadAlertCount = arr[5] as Int,
+            criticalUnreadAlertCount = arr[6] as Int,
+            streamState = arr[7] as StreamConnectionState,
+            isLoading = arr[8] as Boolean,
+            error = arr[9] as String?
+        )
+    }
+
     val uiState: StateFlow<AegisUiState> = combine(
         coreMarketFlow,
         quantFlow,
         bridgeStatusFlow,
-        metaFlow
-    ) { core, quant, bridge, meta ->
+        metaFlow,
+        signalsAlertsFlow
+    ) { core, quant, bridge, meta, sa ->
         val defaultToday = quant.trailing7Days.lastOrNull()?.dayKey
+        val filteredSigs = filterSignals(meta.scannedSignals, sa.signalsFilter)
+        val filteredAlerts = filterAlerts(sa.alerts, sa.alertsFilter)
+        val detail = sa.selectedSignalId?.let { targetId ->
+            meta.scannedSignals.firstOrNull { it.id == targetId }
+                ?: sa.fetchedDetail?.takeIf { it.id == targetId }
+        }
         AegisUiState(
             config = core.cfg,
             account = core.acc,
@@ -155,7 +240,20 @@ class AegisViewModel(application: Application) : AndroidViewModel(application) {
             pendingOrders = core.pendingOrders,
             closedTrades = core.trades,
             scannedSignals = meta.scannedSignals,
+            filteredSignals = filteredSigs,
+            signalsFilter = sa.signalsFilter,
+            selectedSignalDetail = detail,
+            alerts = sa.alerts,
+            filteredAlerts = filteredAlerts,
+            alertsFilter = sa.alertsFilter,
+            unreadAlertCount = sa.unreadAlertCount,
+            criticalUnreadAlertCount = sa.criticalUnreadAlertCount,
+            streamState = sa.streamState,
+            isLoadingSignalsAlerts = sa.isLoading,
+            signalsAlertsError = sa.error,
+            drawdownHistory = bridge.drawdownHistory,
             bridgeDiagnostics = bridge.diagnostics,
+            bridgeConnectionSnapshot = bridge.connectionSnapshot,
             connectionCheckResult = bridge.checkResult,
             isTestingConnection = bridge.isTesting,
             controlFeedback = bridge.controlFeedback,
@@ -274,6 +372,59 @@ class AegisViewModel(application: Application) : AndroidViewModel(application) {
         return repository.formatSignalShareText(signal)
     }
 
+    fun refreshSignalsAndAlerts() {
+        viewModelScope.launch {
+            _isLoadingSignalsAlerts.value = true
+            _signalsAlertsError.value = null
+            val res = repository.refreshSignalsAndAlerts()
+            if (res.isFailure) {
+                _signalsAlertsError.value = res.exceptionOrNull()?.message ?: "Unable to refresh signals and alerts."
+            }
+            _isLoadingSignalsAlerts.value = false
+        }
+    }
+
+    fun openSignalDetail(signalId: String) {
+        _selectedSignalId.value = signalId
+        viewModelScope.launch {
+            repository.loadSignalDetail(signalId).onSuccess { detail ->
+                _fetchedSignalDetail.value = detail
+            }
+        }
+    }
+
+    fun closeSignalDetail() {
+        _selectedSignalId.value = null
+    }
+
+    fun updateSignalsFilter(filter: SignalsFilterState) {
+        _signalsFilter.value = filter
+    }
+
+    fun updateAlertsFilter(filter: AlertsFilterState) {
+        _alertsFilter.value = filter
+    }
+
+    fun acknowledgeAlert(alertId: String) {
+        viewModelScope.launch {
+            repository.acknowledgeAlert(alertId)
+        }
+    }
+
+    fun acknowledgeAllAlerts() {
+        viewModelScope.launch {
+            repository.acknowledgeAllAlerts()
+        }
+    }
+
+    fun signOut() {
+        viewModelScope.launch {
+            authRepository?.signOut {
+                repository.detachFirestoreSync()
+            }
+        }
+    }
+
     fun disconnectAccount() {
         viewModelScope.launch {
             _controlFeedback.value = null
@@ -283,6 +434,12 @@ class AegisViewModel(application: Application) : AndroidViewModel(application) {
 
     fun reconnect() {
         repository.reconnect()
+    }
+
+    fun setBackgroundMonitoringEnabled(enabled: Boolean) {
+        viewModelScope.launch {
+            repository.setBackgroundMonitoringEnabled(enabled)
+        }
     }
 
     fun refreshAccountData() {
@@ -362,6 +519,11 @@ class AegisViewModel(application: Application) : AndroidViewModel(application) {
         }
     }
 
+    override fun onCleared() {
+        repository.detachFirestoreSync()
+        super.onCleared()
+    }
+
     private data class CoreBundle(
         val cfg: StoredConnectionConfig,
         val acc: AccountTelemetry,
@@ -382,9 +544,11 @@ class AegisViewModel(application: Application) : AndroidViewModel(application) {
 
     private data class BridgeBundle(
         val diagnostics: BridgeDiagnostics?,
+        val connectionSnapshot: BridgeConnectionSnapshot,
         val checkResult: BridgeConnectionCheckResult?,
         val isTesting: Boolean,
-        val controlFeedback: String?
+        val controlFeedback: String?,
+        val drawdownHistory: List<DrawdownSample>
     )
 
     private data class MetaBundle(
@@ -396,4 +560,74 @@ class AegisViewModel(application: Application) : AndroidViewModel(application) {
         val aiState: AiInsightState,
         val scannedSignals: List<ScannedSignal>
     )
+
+    private data class SignalsAlertsBundle(
+        val signalsFilter: SignalsFilterState,
+        val selectedSignalId: String?,
+        val fetchedDetail: ScannedSignal?,
+        val alerts: List<AegisAlert>,
+        val alertsFilter: AlertsFilterState,
+        val unreadAlertCount: Int,
+        val criticalUnreadAlertCount: Int,
+        val streamState: StreamConnectionState,
+        val isLoading: Boolean,
+        val error: String?
+    )
+
+    companion object {
+        fun factory(
+            application: Application,
+            authRepository: AuthRepository,
+            firestoreSync: FirestoreSyncRepository,
+            activeUid: String
+        ): ViewModelProvider.Factory = object : ViewModelProvider.Factory {
+            @Suppress("UNCHECKED_CAST")
+            override fun <T : ViewModel> create(modelClass: Class<T>): T {
+                return AegisViewModel(
+                    application = application,
+                    authRepository = authRepository,
+                    firestoreSync = firestoreSync,
+                    activeUid = activeUid
+                ) as T
+            }
+        }
+
+        fun filterSignals(
+            signals: List<ScannedSignal>,
+            filter: SignalsFilterState
+        ): List<ScannedSignal> {
+            return signals.filter { sig ->
+                val matchSym = filter.symbol.isNullOrBlank() || sig.symbol.equals(filter.symbol, ignoreCase = true)
+                val matchDir = filter.direction == null || sig.direction == filter.direction
+                val matchTf = filter.timeframe.isNullOrBlank() || sig.timeframe.equals(filter.timeframe, ignoreCase = true)
+                val matchStatus = filter.status == null || sig.status == filter.status
+                matchSym && matchDir && matchTf && matchStatus
+            }
+        }
+
+        fun filterAlerts(
+            alerts: List<AegisAlert>,
+            filter: AlertsFilterState,
+            nowEpochSec: Long = System.currentTimeMillis() / 1000L
+        ): List<AegisAlert> {
+            val todayPrefix = Instant.ofEpochSecond(nowEpochSec)
+                .atZone(ZoneOffset.UTC)
+                .toLocalDate()
+                .toString()
+            return alerts.filter { alert ->
+                val matchCat = filter.category == null || alert.category == filter.category
+                val matchSev = filter.severity == null || alert.severity == filter.severity
+                val matchSym = filter.symbol.isNullOrBlank() || (alert.symbol?.equals(filter.symbol, ignoreCase = true) == true)
+                val matchAck = !filter.unacknowledgedOnly || !alert.acknowledged
+                val matchDate = when (filter.dateFilter) {
+                    AlertDateFilter.ALL -> true
+                    AlertDateFilter.TODAY -> alert.createdUtc.startsWith(todayPrefix) ||
+                        Instant.ofEpochSecond(alert.createdEpochSec).atZone(ZoneOffset.UTC).toLocalDate().toString() == todayPrefix
+                    AlertDateFilter.LAST_24H -> alert.createdEpochSec >= nowEpochSec - 86_400L
+                    AlertDateFilter.LAST_7D -> alert.createdEpochSec >= nowEpochSec - (7L * 86_400L)
+                }
+                matchCat && matchSev && matchSym && matchAck && matchDate
+            }
+        }
+    }
 }

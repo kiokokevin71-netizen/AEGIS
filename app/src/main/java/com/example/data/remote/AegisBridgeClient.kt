@@ -2,12 +2,16 @@ package com.example.data.remote
 
 import android.util.Log
 import com.example.domain.model.AccountTelemetry
+import com.example.domain.model.AegisAlert
+import com.example.domain.model.AlertCategory
+import com.example.domain.model.AlertSeverity
 import com.example.domain.model.BridgeConnectionCheckResult
 import com.example.domain.model.BridgeDiagnostics
 import com.example.domain.model.BridgeOperatingState
 import com.example.domain.model.ClosedTrade
 import com.example.domain.model.ConnectionStatus
 import com.example.domain.model.ConnectionType
+import com.example.domain.model.DrawdownSample
 import com.example.domain.model.MarketQuote
 import com.example.domain.model.MarketRegime
 import com.example.domain.model.OhlcCandle
@@ -15,8 +19,13 @@ import com.example.domain.model.OpenPosition
 import com.example.domain.model.PendingOrder
 import com.example.domain.model.ScannedSignal
 import com.example.domain.model.SignalDirection
+import com.example.domain.model.SignalStatus
 import com.example.domain.model.StopStage
+import com.example.domain.model.StreamConnectionState
 import com.example.domain.quant.Indicators
+import okhttp3.Response
+import okhttp3.WebSocket
+import okhttp3.WebSocketListener
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.Job
@@ -75,6 +84,41 @@ data class BridgeControlStatus(
     val state: BridgeOperatingState,
     val message: String
 )
+
+data class PaginatedSignalsPage(
+    val items: List<ScannedSignal>,
+    val total: Int,
+    val limit: Int,
+    val offset: Int,
+    val hasMore: Boolean
+)
+
+data class PaginatedAlertsPage(
+    val items: List<AegisAlert>,
+    val total: Int,
+    val unreadCount: Int,
+    val limit: Int,
+    val offset: Int,
+    val hasMore: Boolean
+)
+
+data class BridgeHealthStatus(
+    val status: String,
+    val mt5Connected: Boolean,
+    val terminalInitialized: Boolean,
+    val accountVerified: Boolean,
+    val brokerVerified: Boolean,
+    val serverVerified: Boolean,
+    val isDemoAccount: Boolean,
+    val operatingMode: String,
+    val scanningEnabled: Boolean,
+    val executionEnabled: Boolean,
+    val stateLabel: String,
+    val lastError: String?,
+    val timestampEpoch: Long
+)
+
+class BridgeAuthException(val httpCode: Int, message: String) : IllegalStateException(message)
 
 class AegisBridgeClient(
     private val okHttpClient: OkHttpClient = OkHttpClient.Builder()
@@ -143,10 +187,22 @@ class AegisBridgeClient(
                 else -> BridgeOperatingState.CONNECTED
             }
         }
+
+        internal fun redactSecret(raw: String?, secret: String = ""): String {
+            var cleaned = raw.orEmpty()
+            if (secret.isNotBlank()) {
+                cleaned = cleaned.replace(secret, "[REDACTED]")
+            }
+            cleaned = cleaned.replace(Regex("Bearer\\s+\\S+", RegexOption.IGNORE_CASE), "Bearer [REDACTED]")
+            return cleaned
+        }
     }
 
     private val scope = CoroutineScope(SupervisorJob() + Dispatchers.IO)
     private var pollingJob: Job? = null
+    private var wsReconnectJob: Job? = null
+    @Volatile private var activeWebSocket: WebSocket? = null
+    @Volatile private var manuallyDisconnected: Boolean = false
 
     @Volatile private var baseUrl: String = ""
     @Volatile private var authToken: String = ""
@@ -172,11 +228,34 @@ class AegisBridgeClient(
     private val _bridgeSignals = MutableStateFlow<List<ScannedSignal>>(emptyList())
     val bridgeSignals: StateFlow<List<ScannedSignal>> = _bridgeSignals.asStateFlow()
 
+    private val _bridgeAlerts = MutableStateFlow<List<AegisAlert>>(emptyList())
+    val bridgeAlerts: StateFlow<List<AegisAlert>> = _bridgeAlerts.asStateFlow()
+
+    private val _liveAlertEvents = MutableSharedFlow<AegisAlert>(extraBufferCapacity = 32)
+    val liveAlertEvents: SharedFlow<AegisAlert> = _liveAlertEvents.asSharedFlow()
+
+    private val _streamState = MutableStateFlow(StreamConnectionState.DISCONNECTED)
+    val streamState: StateFlow<StreamConnectionState> = _streamState.asStateFlow()
+
     private val _diagnostics = MutableStateFlow<BridgeDiagnostics?>(null)
     val diagnostics: StateFlow<BridgeDiagnostics?> = _diagnostics.asStateFlow()
 
+    private val _lastHeartbeatEpochMs = MutableStateFlow<Long?>(null)
+    val lastHeartbeatEpochMs: StateFlow<Long?> = _lastHeartbeatEpochMs.asStateFlow()
+
+    private val _drawdownHistory = MutableStateFlow<List<DrawdownSample>>(emptyList())
+    val drawdownHistory: StateFlow<List<DrawdownSample>> = _drawdownHistory.asStateFlow()
+
+    @Volatile private var lastDrawdownAccountKey: String? = null
+
     private val _events = MutableSharedFlow<DerivEventLog>(extraBufferCapacity = 32)
     val events: SharedFlow<DerivEventLog> = _events.asSharedFlow()
+
+    fun currentBaseUrl(): String = baseUrl
+
+    fun hasCredentials(): Boolean = baseUrl.isNotBlank() && authToken.isNotBlank()
+
+    fun isWebSocketLive(): Boolean = activeWebSocket != null && _streamState.value == StreamConnectionState.LIVE_WS
 
     fun configure(
         url: String,
@@ -218,7 +297,12 @@ class AegisBridgeClient(
         }
 
         val normalizedUrl = configResult.getOrThrow()
+        manuallyDisconnected = false
         pollingJob?.cancel()
+        wsReconnectJob?.cancel()
+        activeWebSocket?.close(1000, "Reconnecting")
+        activeWebSocket = null
+        _streamState.value = StreamConnectionState.RECONNECTING
         _account.value = AccountTelemetry(
             connectionStatus = ConnectionStatus.CONNECTING,
             connectionType = ConnectionType.AEGIS_BRIDGE,
@@ -228,28 +312,185 @@ class AegisBridgeClient(
             statusMessage = "Connecting to AEGIS Windows Bridge at $normalizedUrl..."
         )
 
+        openStreamWebSocket(normalizedUrl, authToken, backoffMs = 2_000L)
+
         pollingJob = scope.launch {
-            var backoffMs = 2500L
+            val backoffSteps = listOf(2_000L, 5_000L, 10_000L, 20_000L, 30_000L)
+            var failureIndex = 0
+            var lastLoggedError: String? = null
             while (isActive) {
                 val res = syncAllOnce()
                 if (res.isSuccess) {
-                    backoffMs = 2500L
-                    delay(2500L)
+                    failureIndex = 0
+                    lastLoggedError = null
+                    if (_streamState.value != StreamConnectionState.LIVE_WS) {
+                        _streamState.value = StreamConnectionState.POLLING_FALLBACK
+                    }
+                    delay(if (_streamState.value == StreamConnectionState.LIVE_WS) 5000L else 2500L)
                 } else {
-                    val msg = res.exceptionOrNull()?.message.orEmpty()
-                    if (msg.contains("HTTP 401") || msg.contains("HTTP 403")) {
-                        // Stop polling on invalid/missing token until operator updates credentials
+                    val err = res.exceptionOrNull()
+                    val msg = redactSecret(err?.message ?: "Bridge sync failed", authToken)
+                    val isAuthErr = err is BridgeAuthException || msg.contains("HTTP 401") || msg.contains("HTTP 403")
+                    _streamState.value = if (isAuthErr) {
+                        StreamConnectionState.ERROR
+                    } else {
+                        StreamConnectionState.RECONNECTING
+                    }
+                    if (msg != lastLoggedError) {
+                        lastLoggedError = msg
+                        _events.tryEmit(DerivEventLog("Bridge Sync Error", msg, isError = true))
+                    }
+                    if (isAuthErr) {
                         break
                     }
-                    delay(backoffMs)
-                    backoffMs = (backoffMs * 2).coerceAtMost(15_000L)
+                    val waitMs = backoffSteps[failureIndex.coerceAtMost(backoffSteps.lastIndex)]
+                    failureIndex++
+                    delay(waitMs)
                 }
             }
         }
     }
 
-    fun disconnect(reason: String = "Disconnected") {
+    fun prepareManagedConnection(
+        url: String,
+        bearerToken: String,
+        expectedBroker: String = "Deriv.com Limited",
+        expectedServer: String = "",
+        symbol: String = "XAUUSD"
+    ): Result<String> {
+        val configResult = configure(url, bearerToken, expectedBroker, expectedServer, symbol)
+        if (configResult.isFailure) {
+            val err = redactSecret(configResult.exceptionOrNull()?.message ?: "Invalid bridge URL", authToken)
+            stopInternalPollingOnly()
+            _account.value = AccountTelemetry(
+                connectionStatus = ConnectionStatus.ERROR,
+                connectionType = ConnectionType.AEGIS_BRIDGE,
+                brokerName = this.expectedBroker,
+                brokerServer = "INVALID URL",
+                bridgeState = BridgeOperatingState.DISCONNECTED,
+                statusMessage = err
+            )
+            return Result.failure(IllegalArgumentException(err))
+        }
+        manuallyDisconnected = false
+        stopInternalPollingOnly()
+        return configResult
+    }
+
+    fun ensureLiveWebSocketOpen() {
+        val url = baseUrl
+        val token = authToken
+        if (manuallyDisconnected || url.isBlank() || token.isBlank()) return
+        if (activeWebSocket != null) return
+        openStreamWebSocket(url, token, backoffMs = 2_000L)
+    }
+
+    fun markStreamState(state: StreamConnectionState) {
+        _streamState.value = state
+    }
+
+    fun stopInternalPollingOnly() {
         pollingJob?.cancel()
+        pollingJob = null
+    }
+
+    private fun openStreamWebSocket(normalizedUrl: String, token: String, backoffMs: Long) {
+        if (manuallyDisconnected || normalizedUrl.isBlank() || token.isBlank()) return
+        val wsUrl = normalizedUrl
+            .replaceFirst("https://", "wss://", ignoreCase = true)
+            .replaceFirst("http://", "ws://", ignoreCase = true) + "/ws/stream"
+
+        val req = Request.Builder()
+            .url(wsUrl)
+            .header("Authorization", "Bearer $token")
+            .build()
+
+        activeWebSocket = okHttpClient.newWebSocket(req, object : WebSocketListener() {
+            override fun onOpen(webSocket: WebSocket, response: Response) {
+                _streamState.value = StreamConnectionState.LIVE_WS
+                _lastHeartbeatEpochMs.value = System.currentTimeMillis()
+            }
+
+            override fun onMessage(webSocket: WebSocket, text: String) {
+                _lastHeartbeatEpochMs.value = System.currentTimeMillis()
+                runCatching {
+                    val obj = JSONObject(text)
+                    when (obj.optString("type")) {
+                        "connected" -> {
+                            _streamState.value = StreamConnectionState.LIVE_WS
+                        }
+                        "signal" -> {
+                            val data = obj.optJSONObject("data") ?: return
+                            val parsed = parseSignalObject(data, "${_account.value.brokerName} (${_account.value.brokerServer})")
+                            val current = _bridgeSignals.value.toMutableList()
+                            current.removeAll { it.id == parsed.id }
+                            current.add(0, parsed)
+                            _bridgeSignals.value = current.sortedByDescending { it.createdAtMs }
+                        }
+                        "alert" -> {
+                            val data = obj.optJSONObject("data") ?: return
+                            val alert = parseAlertObject(data)
+                            val current = _bridgeAlerts.value.toMutableList()
+                            current.removeAll { it.id == alert.id || it.dedupKey == alert.dedupKey }
+                            current.add(0, alert)
+                            _bridgeAlerts.value = current.sortedByDescending { it.createdEpochSec }
+                            _liveAlertEvents.tryEmit(alert)
+                        }
+                        "alerts_ack_all" -> {
+                            val nowSec = System.currentTimeMillis() / 1000L
+                            _bridgeAlerts.value = _bridgeAlerts.value.map {
+                                if (it.acknowledged) it else it.copy(acknowledged = true, acknowledgedEpochSec = nowSec)
+                            }
+                        }
+                    }
+                }.onFailure { err ->
+                    Log.w(TAG, "Failed parsing WebSocket event", err)
+                }
+            }
+
+            override fun onClosed(webSocket: WebSocket, code: Int, reason: String) {
+                activeWebSocket = null
+                scheduleWsReconnect(normalizedUrl, token, backoffMs, code)
+            }
+
+            override fun onFailure(webSocket: WebSocket, t: Throwable, response: Response?) {
+                activeWebSocket = null
+                val code = response?.code ?: 0
+                scheduleWsReconnect(normalizedUrl, token, backoffMs, code)
+            }
+        })
+    }
+
+    private fun scheduleWsReconnect(normalizedUrl: String, token: String, currentBackoffMs: Long, code: Int) {
+        if (manuallyDisconnected || code == 401 || code == 403 || code == 1008) {
+            if (code == 401 || code == 403 || code == 1008) {
+                _streamState.value = StreamConnectionState.ERROR
+            }
+            return
+        }
+        _streamState.value = StreamConnectionState.POLLING_FALLBACK
+        wsReconnectJob?.cancel()
+        wsReconnectJob = scope.launch {
+            delay(currentBackoffMs)
+            if (isActive && !manuallyDisconnected && baseUrl == normalizedUrl && authToken == token) {
+                val nextBackoff = when {
+                    currentBackoffMs < 5_000L -> 5_000L
+                    currentBackoffMs < 10_000L -> 10_000L
+                    currentBackoffMs < 20_000L -> 20_000L
+                    else -> 30_000L
+                }
+                openStreamWebSocket(normalizedUrl, token, nextBackoff)
+            }
+        }
+    }
+
+    fun disconnect(reason: String = "Disconnected") {
+        manuallyDisconnected = true
+        pollingJob?.cancel()
+        wsReconnectJob?.cancel()
+        activeWebSocket?.close(1000, reason)
+        activeWebSocket = null
+        _streamState.value = StreamConnectionState.DISCONNECTED
         _account.value = AccountTelemetry(
             connectionStatus = ConnectionStatus.DISCONNECTED,
             connectionType = ConnectionType.AEGIS_BRIDGE,
@@ -265,7 +506,10 @@ class AegisBridgeClient(
         _pendingOrders.value = emptyList()
         _closedTrades.value = emptyList()
         _bridgeSignals.value = emptyList()
+        _bridgeAlerts.value = emptyList()
         _diagnostics.value = null
+        _drawdownHistory.value = emptyList()
+        lastDrawdownAccountKey = null
     }
 
     suspend fun testConnection(
@@ -386,6 +630,117 @@ class AegisBridgeClient(
         }
     }
 
+    suspend fun checkHealth(url: String = baseUrl): Result<BridgeHealthStatus> = withContext(Dispatchers.IO) {
+        val validUrl = validateBridgeUrl(url).getOrElse { return@withContext Result.failure(it) }
+        executeGetJson("$validUrl/health", "", includeAuth = false).map { healthJson ->
+            _lastHeartbeatEpochMs.value = System.currentTimeMillis()
+            BridgeHealthStatus(
+                status = healthJson.optString("status", "ok"),
+                mt5Connected = healthJson.optBoolean("mt5_connected", false),
+                terminalInitialized = healthJson.optBoolean("terminal_initialized", false),
+                accountVerified = healthJson.optBoolean("account_verified", false),
+                brokerVerified = healthJson.optBoolean("broker_verified", false),
+                serverVerified = healthJson.optBoolean("server_verified", false),
+                isDemoAccount = healthJson.optBoolean("is_demo_account", false),
+                operatingMode = healthJson.optString("operating_mode", "DEMO_ONLY"),
+                scanningEnabled = healthJson.optBoolean("scanning_enabled", false),
+                executionEnabled = healthJson.optBoolean("execution_enabled", false),
+                stateLabel = healthJson.optString("state_label", "DISCONNECTED"),
+                lastError = healthJson.optString("last_error").ifBlank { null },
+                timestampEpoch = healthJson.optLong("timestamp_epoch", System.currentTimeMillis() / 1000L)
+            )
+        }
+    }
+
+    suspend fun checkDiagnostics(
+        url: String = baseUrl,
+        token: String = authToken
+    ): Result<BridgeDiagnostics> = withContext(Dispatchers.IO) {
+        val validUrl = validateBridgeUrl(url).getOrElse { return@withContext Result.failure(it) }
+        val cleanToken = token.trim()
+        if (cleanToken.isBlank()) {
+            return@withContext Result.failure(BridgeAuthException(401, "Bridge Bearer Token is required."))
+        }
+        executeGetJson("$validUrl/diagnostics", cleanToken, includeAuth = true).map { diagJson ->
+            _lastHeartbeatEpochMs.value = System.currentTimeMillis()
+            parseDiagnostics(diagJson).also { _diagnostics.value = it }
+        }
+    }
+
+    suspend fun syncManagedOnce(): Result<BridgeDiagnostics> = withContext(Dispatchers.IO) {
+        val url = baseUrl
+        val token = authToken
+        if (url.isBlank()) {
+            return@withContext Result.failure(IllegalStateException("Windows Bridge URL is not configured."))
+        }
+        if (token.isBlank()) {
+            val msg = "Bridge Bearer Token is required."
+            _account.value = _account.value.copy(
+                connectionStatus = ConnectionStatus.ERROR,
+                bridgeState = BridgeOperatingState.DISCONNECTED,
+                executionEnabled = false,
+                statusMessage = msg
+            )
+            return@withContext Result.failure(BridgeAuthException(401, msg))
+        }
+
+        val diagRes = executeGetJson("$url/diagnostics", token, includeAuth = true)
+        if (diagRes.isFailure) {
+            val err = diagRes.exceptionOrNull()
+            if (err is BridgeAuthException) {
+                _account.value = _account.value.copy(
+                    connectionStatus = ConnectionStatus.ERROR,
+                    bridgeState = BridgeOperatingState.DISCONNECTED,
+                    scanningEnabled = false,
+                    executionEnabled = false,
+                    statusMessage = "Authentication failed (HTTP ${err.httpCode}). Verify Bridge Bearer Token in Settings."
+                )
+                return@withContext Result.failure(err)
+            }
+            return@withContext Result.failure(err ?: IllegalStateException("Bridge diagnostics unreachable"))
+        }
+
+        val diag = parseDiagnostics(diagRes.getOrThrow())
+        _diagnostics.value = diag
+        _lastHeartbeatEpochMs.value = System.currentTimeMillis()
+
+        if (!diag.mt5Connected) {
+            _account.value = _account.value.copy(
+                connectionStatus = ConnectionStatus.ERROR,
+                connectionType = ConnectionType.AEGIS_BRIDGE,
+                brokerName = diag.actualBroker ?: expectedBroker,
+                brokerServer = diag.actualServer ?: "MT5 DISCONNECTED",
+                loginId = diag.accountLogin ?: "",
+                bridgeState = BridgeOperatingState.DISCONNECTED,
+                scanningEnabled = diag.scanningEnabled,
+                executionEnabled = false,
+                statusMessage = "Windows Bridge connected • MT5 terminal disconnected: ${diag.lastError ?: "Open MetaTrader 5 on Windows."}",
+                lastSyncedEpochMs = System.currentTimeMillis()
+            )
+            syncSignalsAndAlertsOnly(url, token)
+            return@withContext Result.success(diag)
+        }
+
+        val syncRes = syncAllOnce()
+        if (syncRes.isFailure) {
+            return@withContext Result.failure(syncRes.exceptionOrNull() ?: IllegalStateException("Bridge sync failed"))
+        }
+        Result.success(diag)
+    }
+
+    private fun syncSignalsAndAlertsOnly(url: String, token: String) {
+        executeGetArray("$url/signals?scan_now=false&limit=100", token).onSuccess { arr ->
+            parseSignals(arr)
+        }
+        executeGetJson("$url/alerts?limit=150&offset=0", token, includeAuth = true).onSuccess { obj ->
+            val arr = obj.optJSONArray("items") ?: JSONArray()
+            val list = (0 until arr.length()).mapNotNull { idx ->
+                arr.optJSONObject(idx)?.let { parseAlertObject(it) }
+            }
+            _bridgeAlerts.value = list
+        }
+    }
+
     suspend fun syncAllOnce(): Result<Unit> = withContext(Dispatchers.IO) {
         val url = baseUrl
         val token = authToken
@@ -400,26 +755,43 @@ class AegisBridgeClient(
                 executionEnabled = false,
                 statusMessage = msg
             )
-            return@withContext Result.failure(IllegalStateException(msg))
+            return@withContext Result.failure(BridgeAuthException(401, msg))
         }
 
-        // 1. Fetch diagnostics (non-fatal if MT5 offline)
-        executeGetJson("$url/diagnostics", token, includeAuth = true).onSuccess { diagJson ->
-            _diagnostics.value = parseDiagnostics(diagJson)
+        // 1. Fetch diagnostics (non-fatal unless HTTP 401/403)
+        val diagRes = executeGetJson("$url/diagnostics", token, includeAuth = true)
+        if (diagRes.isSuccess) {
+            _diagnostics.value = parseDiagnostics(diagRes.getOrThrow())
+            _lastHeartbeatEpochMs.value = System.currentTimeMillis()
+        } else {
+            val diagErr = diagRes.exceptionOrNull()
+            if (diagErr is BridgeAuthException) {
+                _account.value = _account.value.copy(
+                    connectionStatus = ConnectionStatus.ERROR,
+                    bridgeState = BridgeOperatingState.DISCONNECTED,
+                    scanningEnabled = false,
+                    executionEnabled = false,
+                    statusMessage = diagErr.message ?: "Authentication failed"
+                )
+                return@withContext Result.failure(diagErr)
+            }
         }
 
         // 2. Fetch account telemetry
         val accountRes = executeGetJson("$url/account", token, includeAuth = true)
         if (accountRes.isFailure) {
-            val msg = accountRes.exceptionOrNull()?.message ?: "Failed querying /account"
+            val err = accountRes.exceptionOrNull()
+            val msg = redactSecret(err?.message ?: "Failed querying /account", token)
             _account.value = _account.value.copy(
                 connectionStatus = ConnectionStatus.ERROR,
                 bridgeState = BridgeOperatingState.DISCONNECTED,
+                scanningEnabled = false,
                 executionEnabled = false,
                 statusMessage = msg
             )
-            return@withContext Result.failure(IllegalStateException(msg))
+            return@withContext Result.failure(err ?: IllegalStateException(msg))
         }
+        _lastHeartbeatEpochMs.value = System.currentTimeMillis()
         parseAccount(accountRes.getOrThrow())
 
         // 3. Fetch live quote + OHLC candles for selected symbol
@@ -428,7 +800,7 @@ class AegisBridgeClient(
             parseQuote(quoteJson)
         }
 
-        // 4. Fetch open positions, pending orders, history deals, and signals
+        // 4. Fetch open positions, pending orders, history deals, signals, and alerts
         executeGetArray("$url/positions", token).onSuccess { arr ->
             parsePositions(arr)
         }
@@ -438,8 +810,15 @@ class AegisBridgeClient(
         executeGetArray("$url/history?days=14", token).onSuccess { arr ->
             parseHistory(arr)
         }
-        executeGetArray("$url/signals?scan_now=false", token).onSuccess { arr ->
+        executeGetArray("$url/signals?scan_now=false&limit=100", token).onSuccess { arr ->
             parseSignals(arr)
+        }
+        executeGetJson("$url/alerts?limit=150&offset=0", token, includeAuth = true).onSuccess { obj ->
+            val arr = obj.optJSONArray("items") ?: JSONArray()
+            val list = (0 until arr.length()).mapNotNull { idx ->
+                arr.optJSONObject(idx)?.let { parseAlertObject(it) }
+            }
+            _bridgeAlerts.value = list
         }
 
         Result.success(Unit)
@@ -616,6 +995,137 @@ class AegisBridgeClient(
         }
     }
 
+    suspend fun reconcileAmbiguousOrders(): Result<Int> = withContext(Dispatchers.IO) {
+        if (baseUrl.isBlank() || authToken.isBlank()) {
+            return@withContext Result.failure(IllegalStateException("Windows Bridge is not connected."))
+        }
+        executePostJson("$baseUrl/orders/reconcile", authToken, JSONObject()).map { obj ->
+            obj.optInt("remaining_ambiguous", 0)
+        }
+    }
+
+    suspend fun fetchSignalsHistory(
+        symbol: String? = null,
+        direction: String? = null,
+        timeframe: String? = null,
+        status: String? = null,
+        limit: Int = 50,
+        offset: Int = 0
+    ): Result<PaginatedSignalsPage> = withContext(Dispatchers.IO) {
+        if (baseUrl.isBlank() || authToken.isBlank()) {
+            return@withContext Result.failure(IllegalStateException("Windows Bridge is not connected."))
+        }
+        val params = buildList {
+            add("limit=$limit")
+            add("offset=$offset")
+            symbol?.takeIf { it.isNotBlank() }?.let { add("symbol=${URLEncoder.encode(it, "UTF-8")}") }
+            direction?.takeIf { it.isNotBlank() }?.let { add("direction=${URLEncoder.encode(it, "UTF-8")}") }
+            timeframe?.takeIf { it.isNotBlank() }?.let { add("timeframe=${URLEncoder.encode(it, "UTF-8")}") }
+            status?.takeIf { it.isNotBlank() }?.let { add("status=${URLEncoder.encode(it, "UTF-8")}") }
+        }.joinToString("&")
+        executeGetJson("$baseUrl/signals/history?$params", authToken, includeAuth = true).map { obj ->
+            val arr = obj.optJSONArray("items") ?: JSONArray()
+            val acc = _account.value
+            val sourceLabel = "${acc.brokerName} (${acc.brokerServer})"
+            val items = (0 until arr.length()).mapNotNull { idx ->
+                arr.optJSONObject(idx)?.let { parseSignalObject(it, sourceLabel) }
+            }
+            if (offset == 0 && symbol == null && direction == null && timeframe == null && status == null) {
+                _bridgeSignals.value = items
+            }
+            PaginatedSignalsPage(
+                items = items,
+                total = obj.optInt("total", items.size),
+                limit = obj.optInt("limit", limit),
+                offset = obj.optInt("offset", offset),
+                hasMore = obj.optBoolean("has_more", false)
+            )
+        }
+    }
+
+    suspend fun fetchSignalDetail(signalId: String): Result<ScannedSignal> = withContext(Dispatchers.IO) {
+        if (baseUrl.isBlank() || authToken.isBlank()) {
+            return@withContext Result.failure(IllegalStateException("Windows Bridge is not connected."))
+        }
+        val encodedId = URLEncoder.encode(signalId, "UTF-8")
+        executeGetJson("$baseUrl/signals/$encodedId", authToken, includeAuth = true).map { obj ->
+            val acc = _account.value
+            val fallbackLabel = "${acc.brokerName} (${acc.brokerServer})"
+            val brokerLabel = obj.optString("source_broker").ifBlank { fallbackLabel }
+            parseSignalObject(obj, brokerLabel)
+        }
+    }
+
+    suspend fun fetchAlerts(
+        category: String? = null,
+        severity: String? = null,
+        symbol: String? = null,
+        dateUtc: String? = null,
+        limit: Int = 100,
+        offset: Int = 0
+    ): Result<PaginatedAlertsPage> = withContext(Dispatchers.IO) {
+        if (baseUrl.isBlank() || authToken.isBlank()) {
+            return@withContext Result.failure(IllegalStateException("Windows Bridge is not connected."))
+        }
+        val params = buildList {
+            add("limit=$limit")
+            add("offset=$offset")
+            category?.takeIf { it.isNotBlank() }?.let { add("category=${URLEncoder.encode(it, "UTF-8")}") }
+            severity?.takeIf { it.isNotBlank() }?.let { add("severity=${URLEncoder.encode(it, "UTF-8")}") }
+            symbol?.takeIf { it.isNotBlank() }?.let { add("symbol=${URLEncoder.encode(it, "UTF-8")}") }
+            dateUtc?.takeIf { it.isNotBlank() }?.let { add("date_utc=${URLEncoder.encode(it, "UTF-8")}") }
+        }.joinToString("&")
+        executeGetJson("$baseUrl/alerts?$params", authToken, includeAuth = true).map { obj ->
+            val arr = obj.optJSONArray("items") ?: JSONArray()
+            val items = (0 until arr.length()).mapNotNull { idx ->
+                arr.optJSONObject(idx)?.let { parseAlertObject(it) }
+            }
+            if (offset == 0 && category == null && severity == null && symbol == null && dateUtc == null) {
+                _bridgeAlerts.value = items
+            }
+            PaginatedAlertsPage(
+                items = items,
+                total = obj.optInt("total", items.size),
+                unreadCount = obj.optInt("unread_count", items.count { !it.acknowledged }),
+                limit = obj.optInt("limit", limit),
+                offset = obj.optInt("offset", offset),
+                hasMore = obj.optBoolean("has_more", false)
+            )
+        }
+    }
+
+    suspend fun acknowledgeAlert(alertId: String, by: String = "android_operator"): Result<AegisAlert> =
+        withContext(Dispatchers.IO) {
+            if (baseUrl.isBlank() || authToken.isBlank()) {
+                return@withContext Result.failure(IllegalStateException("Windows Bridge is not connected."))
+            }
+            val encodedId = URLEncoder.encode(alertId, "UTF-8")
+            val payload = JSONObject().put("acknowledged_by", by)
+            executePostJson("$baseUrl/alerts/$encodedId/acknowledge", authToken, payload).map { obj ->
+                val alertJson = obj.optJSONObject("alert")
+                    ?: throw IllegalStateException("Bridge acknowledgement response missing alert payload")
+                val parsed = parseAlertObject(alertJson)
+                _bridgeAlerts.value = _bridgeAlerts.value.map { if (it.id == parsed.id) parsed else it }
+                parsed
+            }
+        }
+
+    suspend fun acknowledgeAllAlerts(by: String = "android_operator"): Result<Int> =
+        withContext(Dispatchers.IO) {
+            if (baseUrl.isBlank() || authToken.isBlank()) {
+                return@withContext Result.failure(IllegalStateException("Windows Bridge is not connected."))
+            }
+            val payload = JSONObject().put("acknowledged_by", by)
+            executePostJson("$baseUrl/alerts/acknowledge-all", authToken, payload).map { obj ->
+                val count = obj.optInt("acknowledged_count", 0)
+                val nowSec = System.currentTimeMillis() / 1000L
+                _bridgeAlerts.value = _bridgeAlerts.value.map {
+                    if (it.acknowledged) it else it.copy(acknowledged = true, acknowledgedEpochSec = nowSec, acknowledgedBy = by)
+                }
+                count
+            }
+        }
+
     suspend fun postSignalWebhook(webhookUrl: String, signal: ScannedSignal): Result<Unit> =
         withContext(Dispatchers.IO) {
             val url = webhookUrl.trim()
@@ -673,12 +1183,17 @@ class AegisBridgeClient(
             okHttpClient.newCall(reqBuilder.build()).execute().use { resp ->
                 val body = resp.body?.string().orEmpty()
                 if (!resp.isSuccessful) {
-                    return Result.failure(IllegalStateException(extractErrorDetail(resp.code, resp.message, body)))
+                    val detail = extractErrorDetail(resp.code, resp.message, body, token)
+                    return if (resp.code == 401 || resp.code == 403) {
+                        Result.failure(BridgeAuthException(resp.code, detail))
+                    } else {
+                        Result.failure(IllegalStateException(detail))
+                    }
                 }
                 Result.success(JSONObject(body.ifBlank { "{}" }))
             }
         } catch (e: Exception) {
-            Result.failure(IllegalStateException(e.localizedMessage ?: "Network timeout or unreachable bridge"))
+            Result.failure(IllegalStateException(redactSecret(e.localizedMessage ?: "Network timeout or unreachable bridge", token)))
         }
     }
 
@@ -691,12 +1206,17 @@ class AegisBridgeClient(
             okHttpClient.newCall(reqBuilder.build()).execute().use { resp ->
                 val body = resp.body?.string().orEmpty()
                 if (!resp.isSuccessful) {
-                    return Result.failure(IllegalStateException(extractErrorDetail(resp.code, resp.message, body)))
+                    val detail = extractErrorDetail(resp.code, resp.message, body, token)
+                    return if (resp.code == 401 || resp.code == 403) {
+                        Result.failure(BridgeAuthException(resp.code, detail))
+                    } else {
+                        Result.failure(IllegalStateException(detail))
+                    }
                 }
                 Result.success(JSONArray(body.ifBlank { "[]" }))
             }
         } catch (e: Exception) {
-            Result.failure(IllegalStateException(e.localizedMessage ?: "Network error"))
+            Result.failure(IllegalStateException(redactSecret(e.localizedMessage ?: "Network error", token)))
         }
     }
 
@@ -710,21 +1230,27 @@ class AegisBridgeClient(
             okHttpClient.newCall(req).execute().use { resp ->
                 val body = resp.body?.string().orEmpty()
                 if (!resp.isSuccessful) {
-                    return Result.failure(IllegalStateException(extractErrorDetail(resp.code, resp.message, body)))
+                    val detail = extractErrorDetail(resp.code, resp.message, body, token)
+                    return if (resp.code == 401 || resp.code == 403) {
+                        Result.failure(BridgeAuthException(resp.code, detail))
+                    } else {
+                        Result.failure(IllegalStateException(detail))
+                    }
                 }
                 Result.success(JSONObject(body.ifBlank { "{}" }))
             }
         } catch (e: Exception) {
-            Result.failure(IllegalStateException(e.localizedMessage ?: "Network request failed"))
+            Result.failure(IllegalStateException(redactSecret(e.localizedMessage ?: "Network request failed", token)))
         }
     }
 
-    private fun extractErrorDetail(code: Int, httpMessage: String, body: String): String {
+    private fun extractErrorDetail(code: Int, httpMessage: String, body: String, token: String = authToken): String {
         val detail = runCatching {
             val obj = JSONObject(body)
             obj.optString("detail").ifBlank { obj.optString("message") }
         }.getOrNull().orEmpty()
-        return if (detail.isNotBlank()) "HTTP $code: $detail" else "HTTP $code: ${httpMessage.ifBlank { "Request failed" }}"
+        val raw = if (detail.isNotBlank()) "HTTP $code: $detail" else "HTTP $code: ${httpMessage.ifBlank { "Request failed" }}"
+        return redactSecret(raw, token)
     }
 
     private fun parseDiagnostics(obj: JSONObject): BridgeDiagnostics {
@@ -780,6 +1306,34 @@ class AegisBridgeClient(
         val opMode = acc.optString("operating_mode", "DEMO_ONLY")
         val tradeMode = acc.optString("trade_mode", if (isDemo) "DEMO" else "REAL")
 
+        val syncedEpochMs = acc.optLong("synced_epoch", System.currentTimeMillis() / 1000L) * 1000L
+        val accountKey = "$loginId@$serverName"
+        if (lastDrawdownAccountKey != null && lastDrawdownAccountKey != accountKey) {
+            _drawdownHistory.value = emptyList()
+        }
+        lastDrawdownAccountKey = accountKey
+
+        val rawDailyStart = acc.optDouble("daily_start_equity").takeIf { it.isFinite() && it > 0.0 }
+        val rawPeakEq = acc.optDouble("peak_equity").takeIf { it.isFinite() && it > 0.0 }
+        val rawDailyDdPct = acc.optDouble("daily_drawdown_pct").takeIf { it.isFinite() && it >= 0.0 }
+        val rawPeakDdPct = acc.optDouble("peak_drawdown_pct").takeIf { it.isFinite() && it >= 0.0 }
+        val rawMaxDailyDd = acc.optDouble("max_daily_drawdown_pct").takeIf { it.isFinite() && it > 0.0 }
+        val rawMaxPeakDd = acc.optDouble("max_peak_drawdown_pct").takeIf { it.isFinite() && it > 0.0 }
+
+        val effectiveDailyStart = rawDailyStart ?: if (balance > 0.0) balance else equity
+        val priorMaxPeak = _drawdownHistory.value.maxOfOrNull { it.peakEquity } ?: 0.0
+        val effectivePeak = rawPeakEq ?: maxOf(priorMaxPeak, balance, equity)
+
+        val computedDailyDd = rawDailyDdPct ?: if (effectiveDailyStart > 0.0) {
+            kotlin.math.max(0.0, ((effectiveDailyStart - equity) / effectiveDailyStart) * 100.0)
+        } else 0.0
+        val computedPeakDd = rawPeakDdPct ?: if (effectivePeak > 0.0) {
+            kotlin.math.max(0.0, ((effectivePeak - equity) / effectivePeak) * 100.0)
+        } else 0.0
+
+        val effectiveDailyPnl = if (rawDailyStart != null) equity - rawDailyStart else floating
+        val effectiveDailyPnlBase = rawDailyStart ?: balance
+
         val statusMsg = buildString {
             append("$brokerCompany ($serverName) • #$loginId • $tradeMode")
             if (!brokerVerified) append(" • BROKER MISMATCH")
@@ -810,11 +1364,42 @@ class AegisBridgeClient(
             scanningEnabled = scanning,
             executionEnabled = exec,
             floatingPnl = floating,
-            dailyPnl = floating,
-            dailyPnlPct = if (balance > 0) (floating / balance) * 100.0 else 0.0,
+            dailyPnl = effectiveDailyPnl,
+            dailyPnlPct = if (effectiveDailyPnlBase > 0) (effectiveDailyPnl / effectiveDailyPnlBase) * 100.0 else 0.0,
+            dailyStartEquity = rawDailyStart ?: effectiveDailyStart,
+            peakEquity = rawPeakEq ?: effectivePeak,
+            bridgeDailyDrawdownPct = computedDailyDd,
+            bridgePeakDrawdownPct = computedPeakDd,
+            bridgeMaxDailyDrawdownPct = rawMaxDailyDd,
+            bridgeMaxPeakDrawdownPct = rawMaxPeakDd,
             statusMessage = statusMsg,
-            lastSyncedEpochMs = acc.optLong("synced_epoch", System.currentTimeMillis() / 1000L) * 1000L
+            lastSyncedEpochMs = syncedEpochMs
         )
+
+        val currentHistory = _drawdownHistory.value
+        val lastSample = currentHistory.lastOrNull()
+        val sampleTs = if (lastSample != null && syncedEpochMs <= lastSample.timestampMs) {
+            lastSample.timestampMs + 1L
+        } else {
+            syncedEpochMs
+        }
+        val changed = lastSample == null ||
+            kotlin.math.abs(lastSample.equity - equity) > 1e-4 ||
+            kotlin.math.abs(lastSample.dailyDrawdownPct - computedDailyDd) > 1e-4 ||
+            kotlin.math.abs(lastSample.peakDrawdownPct - computedPeakDd) > 1e-4 ||
+            (syncedEpochMs - lastSample.timestampMs) >= 2_500L
+
+        if (changed) {
+            val newSample = DrawdownSample(
+                timestampMs = sampleTs,
+                equity = equity,
+                dailyStartEquity = effectiveDailyStart,
+                peakEquity = effectivePeak,
+                dailyDrawdownPct = computedDailyDd,
+                peakDrawdownPct = computedPeakDd
+            )
+            _drawdownHistory.value = (currentHistory + newSample).takeLast(120)
+        }
     }
 
     private fun parseQuote(mkt: JSONObject) {
@@ -953,38 +1538,97 @@ class AegisBridgeClient(
         val out = ArrayList<ScannedSignal>(arr.length())
         for (i in 0 until arr.length()) {
             val s = arr.optJSONObject(i) ?: continue
-            val dir = when (s.optString("direction").uppercase(Locale.US)) {
-                "BUY" -> SignalDirection.BUY
-                "SELL" -> SignalDirection.SELL
-                else -> SignalDirection.NO_TRADE
-            }
-            val regime = runCatching { MarketRegime.valueOf(s.optString("regime")) }
-                .getOrDefault(MarketRegime.NO_DATA)
-            out.add(
-                ScannedSignal(
-                    id = s.optString("signal_id"),
-                    symbol = s.optString("symbol", "XAUUSD"),
-                    timeframe = s.optString("timeframe", "M1"),
-                    direction = dir,
-                    confidence = s.optDouble("confidence", 0.0),
-                    entryPrice = s.optDouble("entry_price", 0.0),
-                    stopLoss = s.optDouble("stop_loss").takeIf { it.isFinite() && it > 0.0 },
-                    takeProfit = s.optDouble("take_profit").takeIf { it.isFinite() && it > 0.0 },
-                    regime = regime,
-                    sourceBroker = sourceLabel,
-                    winningAgent = s.optString("strategy", "BRIDGE_SCANNER"),
-                    rationale = s.optString("rationale", ""),
-                    candleEpochSec = s.optLong("candle_epoch", 0L),
-                    createdAtMs = s.optLong("created_epoch", System.currentTimeMillis() / 1000L) * 1000L,
-                    executionStatus = s.optString("execution_status", "SCAN_ONLY"),
-                    riskRewardRatio = s.optDouble("risk_reward_ratio").takeIf { it.isFinite() },
-                    expiresEpochSec = s.optLong("expires_epoch").takeIf { it > 0L },
-                    strategy = s.optString("strategy", "EMA_MOMENTUM_ATR_V1")
-                )
-            )
+            out.add(parseSignalObject(s, sourceLabel))
         }
         _bridgeSignals.value = out
         return out
+    }
+
+    private fun parseSignalObject(s: JSONObject, sourceLabel: String): ScannedSignal {
+        val dir = when (s.optString("direction").uppercase(Locale.US)) {
+            "BUY" -> SignalDirection.BUY
+            "SELL" -> SignalDirection.SELL
+            else -> SignalDirection.NO_TRADE
+        }
+        val regime = runCatching { MarketRegime.valueOf(s.optString("regime")) }
+            .getOrDefault(MarketRegime.NO_DATA)
+        val rawStatus = s.optString("status").ifBlank { s.optString("execution_status", "DETECTED") }
+        val status = SignalStatus.fromRaw(rawStatus)
+        val reasonsArr = s.optJSONArray("validation_reasons")
+        val reasons = if (reasonsArr != null) {
+            (0 until reasonsArr.length()).mapNotNull { idx -> reasonsArr.optString(idx).takeIf { it.isNotBlank() } }
+        } else {
+            emptyList()
+        }
+        val createdSec = s.optLong("created_epoch", System.currentTimeMillis() / 1000L)
+        val updatedSec = if (!s.isNull("updated_epoch")) s.optLong("updated_epoch", createdSec) else createdSec
+        fun optFiniteDouble(key: String): Double? {
+            if (s.isNull(key) || !s.has(key)) return null
+            val v = s.optDouble(key)
+            return v.takeIf { it.isFinite() }
+        }
+
+        return ScannedSignal(
+            id = s.optString("signal_id"),
+            symbol = s.optString("symbol", "XAUUSD"),
+            timeframe = s.optString("timeframe", "M1"),
+            direction = dir,
+            confidence = s.optDouble("confidence", 0.0).takeIf { it.isFinite() } ?: 0.0,
+            entryPrice = s.optDouble("entry_price", 0.0).takeIf { it.isFinite() } ?: 0.0,
+            stopLoss = optFiniteDouble("stop_loss")?.takeIf { it > 0.0 },
+            takeProfit = optFiniteDouble("take_profit")?.takeIf { it > 0.0 },
+            regime = regime,
+            sourceBroker = sourceLabel,
+            winningAgent = s.optString("strategy", "BRIDGE_SCANNER"),
+            rationale = s.optString("rationale", ""),
+            candleEpochSec = s.optLong("candle_epoch", 0L),
+            createdAtMs = createdSec * 1000L,
+            executionStatus = status.label,
+            riskRewardRatio = optFiniteDouble("risk_reward_ratio"),
+            expiresEpochSec = if (!s.isNull("expires_epoch")) s.optLong("expires_epoch").takeIf { it > 0L } else null,
+            strategy = s.optString("strategy", "EMA_MOMENTUM_ATR_V1"),
+            status = status,
+            ema9 = optFiniteDouble("ema9"),
+            ema21 = optFiniteDouble("ema21"),
+            ema50 = optFiniteDouble("ema50"),
+            rsi14 = optFiniteDouble("rsi14"),
+            atr14 = optFiniteDouble("atr14"),
+            spreadPoints = optFiniteDouble("spread_points"),
+            quoteAgeSec = if (!s.isNull("quote_age_sec") && s.has("quote_age_sec")) s.optInt("quote_age_sec") else null,
+            validationPassed = if (!s.isNull("validation_passed") && s.has("validation_passed")) s.optBoolean("validation_passed") else null,
+            validationReasons = reasons,
+            rejectionReason = if (!s.isNull("rejection_reason")) s.optString("rejection_reason").ifBlank { null } else null,
+            updatedAtMs = updatedSec * 1000L,
+            executionTicket = if (!s.isNull("execution_ticket")) s.optLong("execution_ticket").takeIf { it > 0L } else null,
+            executionIntentId = if (!s.isNull("execution_intent_id")) s.optString("execution_intent_id").ifBlank { null } else null,
+            executionError = if (!s.isNull("execution_error")) s.optString("execution_error").ifBlank { null } else null
+        )
+    }
+
+    private fun parseAlertObject(obj: JSONObject): AegisAlert {
+        val createdSec = obj.optLong("created_epoch", System.currentTimeMillis() / 1000L)
+        val createdUtc = obj.optString("created_utc").ifBlank {
+            java.time.Instant.ofEpochSecond(createdSec).toString()
+        }
+        val ackEpoch = if (!obj.isNull("acknowledged_epoch")) obj.optLong("acknowledged_epoch").takeIf { it > 0L } else null
+        val ackUtc = if (!obj.isNull("acknowledged_utc")) obj.optString("acknowledged_utc").ifBlank { null } else null
+        return AegisAlert(
+            id = obj.optString("alert_id"),
+            dedupKey = obj.optString("dedup_key", obj.optString("alert_id")),
+            category = AlertCategory.fromRaw(obj.optString("category")),
+            severity = AlertSeverity.fromRaw(obj.optString("severity")),
+            source = obj.optString("source", "bridge"),
+            symbol = if (!obj.isNull("symbol")) obj.optString("symbol").ifBlank { null } else null,
+            signalId = if (!obj.isNull("signal_id")) obj.optString("signal_id").ifBlank { null } else null,
+            ticket = if (!obj.isNull("ticket")) obj.optLong("ticket").takeIf { it > 0L } else null,
+            message = obj.optString("message", ""),
+            createdEpochSec = createdSec,
+            createdUtc = createdUtc,
+            acknowledged = obj.optBoolean("acknowledged", false),
+            acknowledgedEpochSec = ackEpoch,
+            acknowledgedUtc = ackUtc,
+            acknowledgedBy = if (!obj.isNull("acknowledged_by")) obj.optString("acknowledged_by").ifBlank { null } else null
+        )
     }
 
     private fun parseControlResponse(obj: JSONObject): BridgeControlStatus {

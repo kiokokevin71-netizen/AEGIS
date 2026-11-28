@@ -19,11 +19,12 @@ Deriv.com Limited Demo Trading Server
 
 ## 1. Safety Guarantees
 
-- **Execution disabled by default**: `execution_enabled` always initializes to `False` on startup and after any MT5 connection loss or restart.
-- **Demo-only enforcement (`DEMO_ONLY`)**: Live (`REAL`) accounts are verified as read-only for telemetry and **rejected** on execution authorization and order submission.
-- **Broker & server verification**: Verifies that MT5 reports `Deriv.com Limited` (never `Deriv (SVG) LLC`) and reads the real server name directly from MT5 rather than hardcoding it.
+- **Startup auto-scan & verified demo execution**: On startup, the bridge enables market signal scanning (`scanning_enabled=True`) and automatically arms `DEMO_ONLY` execution (`execution_enabled=True`) **only after** `Deriv.com Limited`, server/login, `DEMO` trade mode, and unresolved-intent reconciliation checks pass. Execution automatically disables on any MT5 connection loss.
+- **Demo-only enforcement (`DEMO_ONLY`)**: Live (`REAL`) accounts are verified as read-only for telemetry and **rejected** on startup auto-arm, execution authorization, and order submission.
+- **Broker, server & login verification**: Strictly verifies exact `Deriv.com Limited` (rejecting `Deriv (SVG) LLC`), configured/active MT5 server, and optional `AEGIS_MT5_LOGIN`.
 - **Zero MT5 passwords in Android**: MT5 account credentials reside only on the Windows host (`.env` or active MT5 terminal session). The Android app connects exclusively to the bridge via `AEGIS_BRIDGE_TOKEN`.
-- **Mandatory risk & validation checks**: Every order checks terminal status, demo account verification, broker verification, symbol availability, quote staleness, spread limit, min/max/step volume, mandatory Stop-Loss, Stop-Level distance, duplicate-order window, and open exposure limits.
+- **Atomic claiming & reconciliation**: Signal scanning deduplicates persistently in SQLite (`signal_history`), claims signals atomically before execution (`SCAN_ONLY -> CLAIMED -> EXECUTED/REJECTED/EXPIRED`), and persists `execution_intents` (`SUBMITTING`/`AMBIGUOUS`) to prevent duplicate retries after MT5 timeouts or restarts until reconciled.
+- **Mandatory risk & drawdown controls**: Every order checks terminal status, demo/broker/server/login verification, quote staleness, spread limit, min/max/step volume, mandatory Stop-Loss, Stop-Level distance, per-trade monetary risk % (`AEGIS_MAX_RISK_PER_TRADE_PCT`), total open monetary risk % (`AEGIS_MAX_TOTAL_OPEN_RISK_PCT`), margin level (`AEGIS_MIN_MARGIN_LEVEL_PCT`), and persisted daily/peak drawdown limits (`AEGIS_MAX_DAILY_DRAWDOWN_PCT`, `AEGIS_MAX_PEAK_DRAWDOWN_PCT`).
 
 ---
 
@@ -101,9 +102,8 @@ Do **not** expose an unencrypted HTTP bridge directly on the public internet. Ch
 In the **AEGIS Android** app -> **Settings**:
 1. Enter the **Windows Bridge URL** and **Bridge Bearer Token**.
 2. Tap **Test Connection** to verify `/health`, broker (`Deriv.com Limited`), actual MT5 server, and `DEMO_ONLY` mode.
-3. Tap **Save & Connect Bridge**.
-4. Tap **Start Scanning** to analyze live MT5 `XAUUSD`, `EURUSD`, `GBPUSD`, `BTCUSD` candles without placing orders.
-5. Only when ready on your **Demo** account, use **Authorize Demo Execution** (requires explicit confirmation).
+3. Tap **Save & Connect Bridge** — auto-scanning and verified `DEMO_ONLY` auto-execution arm immediately on startup.
+4. Use **Stop Scan** or **Disable Exec** anytime in **Settings** to pause scanning or return to scan-only posture.
 
 ---
 
@@ -118,10 +118,12 @@ In the **AEGIS Android** app -> **Settings**:
 | `GET` | `/quotes/{symbol}` | Bearer | Live bid/ask, spread, specs, and M1/M5/M15 OHLC candles |
 | `GET` | `/positions` | Bearer | Open MT5 positions |
 | `GET` | `/orders` | Bearer | Open MT5 pending orders |
-| `GET` | `/history?days=7` | Bearer | Closed MT5 deal history |
-| `GET` | `/signals` | Bearer | Real-candle multi-indicator signals (decoupled from execution) |
-| `POST` | `/orders/validate` | Bearer | Full pre-trade safety & broker verification dry-run |
-| `POST` | `/orders/execute` | Bearer | Demo-only validated order submission to MT5 |
+| `GET` | `/history?days=7` | Bearer | Closed MT5 deal history (paired with opening `DEAL_ENTRY_IN` prices) |
+| `GET` | `/signals` | Bearer | Persistent MT5 candle signals (`SCAN_ONLY`, `CLAIMED`, `EXECUTED`, `EXPIRED`, `REJECTED`) |
+| `POST` | `/orders/validate` | Bearer | Full pre-trade safety, monetary SL risk, and drawdown dry-run |
+| `POST` | `/orders/execute` | Bearer | Demo-only validated order submission with atomic signal claim & intent journal |
+| `POST` | `/orders/reconcile` | Bearer | Reconcile ambiguous/timed-out `SUBMITTING` or `AMBIGUOUS` intents against live MT5 |
+| `GET` | `/orders/intents` | Bearer | Recent persistent execution intents and reconciliation states |
 | `POST` | `/positions/close` | Bearer | Close open MT5 position by ticket |
 | `POST` | `/positions/modify` | Bearer | Update SL/TP on an open MT5 position |
 | `POST` | `/control/start` | Bearer | Start signal scanning and/or explicitly authorize `DEMO_ONLY` execution |
@@ -131,11 +133,12 @@ In the **AEGIS Android** app -> **Settings**:
 
 ## 7. Automated Tests
 
-Bridge unit tests run on any OS (Windows or Linux) using `pytest` and a deterministic `FakeMT5Gateway` (live MT5 terminal execution must still be verified directly on Windows with MetaTrader 5 open):
+Bridge unit tests run on any OS (Windows or Linux) using `pytest` and deterministic stubs (live MT5 terminal execution must still be verified directly on Windows with MetaTrader 5 open):
 
 ```bash
 cd windows_bridge
 pytest tests/test_bridge.py -v
+python -m unittest tests/test_engine_stdlib.py -v
 ```
 
 ---
@@ -161,5 +164,5 @@ From the repository root:
 - **`HTTP 503: Bridge bearer token is not configured`**: Replace `CHANGE_ME_TO_A_STRONG_RANDOM_TOKEN` in `windows_bridge/.env` with your real random token.
 - **`HTTP 503: MT5 terminal is unavailable`**: Launch MetaTrader 5 Desktop on Windows and ensure you are signed in (check bottom-right connection bars in MT5).
 - **`Broker mismatch: expected 'Deriv.com Limited'`**: Check `Journal` / `Account` in MT5 to confirm your account company is `Deriv.com Limited`.
-- **`Execution is DISABLED by safety policy`**: Execution resets to `false` on every bridge restart or MT5 reconnect. Re-authorize Demo execution explicitly from the Android Settings tab.
+- **`Execution is DISABLED by safety policy`**: Execution is blocked on live (`REAL`) accounts, broker/server mismatches, unresolved intents, or after MT5 disconnect / manual stop. Verify MT5 Demo login (`Deriv.com Limited`) or re-authorize Demo execution in Settings.
 - **`Android Cleartext HTTP blocked`**: Public `http://` URLs to non-local hosts are restricted; use `https://` (e.g., Tailscale Serve / reverse proxy), `http://10.0.2.2:8000` (emulator), or a private LAN/Tailscale IP (`192.168.x.x`, `10.x.x.x`, `100.64.x.x-100.127.x.x`).
