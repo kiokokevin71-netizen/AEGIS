@@ -340,6 +340,10 @@ class BridgeConnectionManager(
                 )
             }
 
+            if (cfg.backgroundMonitorEnabled) {
+                syncForegroundServiceState(enabled = true, active = true)
+            }
+
             val healthCheckOk = verifyHealthThenRecoverIfNeeded(cfg)
             if (healthCheckOk) {
                 cancelRecoveryWork()
@@ -729,7 +733,9 @@ class BridgeConnectionManager(
         if (!enableSystemCallbacks) return
         runCatching {
             if (enabled && active) {
-                BridgeMonitorForegroundService.start(appContext)
+                if (isAppInForeground) {
+                    BridgeMonitorForegroundService.start(appContext)
+                }
             } else {
                 BridgeMonitorForegroundService.stop(appContext)
             }

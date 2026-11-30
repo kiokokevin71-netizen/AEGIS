@@ -7,11 +7,13 @@ import android.security.keystore.KeyProperties
 import android.util.Base64
 import android.util.Log
 import androidx.datastore.core.DataStore
+import androidx.datastore.core.handlers.ReplaceFileCorruptionHandler
 import androidx.datastore.preferences.core.PreferenceDataStoreFactory
 import androidx.datastore.preferences.core.Preferences
 import androidx.datastore.preferences.core.booleanPreferencesKey
 import androidx.datastore.preferences.core.doublePreferencesKey
 import androidx.datastore.preferences.core.edit
+import androidx.datastore.preferences.core.emptyPreferences
 import androidx.datastore.preferences.core.intPreferencesKey
 import androidx.datastore.preferences.core.stringPreferencesKey
 import com.example.domain.model.ConnectionType
@@ -85,6 +87,7 @@ class TokenCryptoStore(context: Context) {
             val cacheKey = targetFile.absolutePath
             return dataStores.getOrPut(cacheKey) {
                 PreferenceDataStoreFactory.create(
+                    corruptionHandler = ReplaceFileCorruptionHandler { emptyPreferences() },
                     scope = CoroutineScope(SupervisorJob() + Dispatchers.IO),
                     produceFile = { targetFile }
                 )

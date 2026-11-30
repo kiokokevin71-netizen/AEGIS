@@ -152,7 +152,7 @@ class BridgeMonitorForegroundService : Service() {
         } ?: snapshot.statusMessage
 
         return NotificationCompat.Builder(this, CHANNEL_ID)
-            .setSmallIcon(R.mipmap.ic_launcher)
+            .setSmallIcon(R.drawable.ic_aegis_notification)
             .setContentTitle(title)
             .setContentText(hbText)
             .setOngoing(true)

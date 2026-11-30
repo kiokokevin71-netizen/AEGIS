@@ -354,6 +354,7 @@ abstract class AegisDatabase : RoomDatabase() {
                     "aegis_audit.db"
                 )
                     .addMigrations(MIGRATION_2_3, MIGRATION_3_4)
+                    .fallbackToDestructiveMigration(dropAllTables = true)
                     .build()
                     .also { INSTANCE = it }
             }
