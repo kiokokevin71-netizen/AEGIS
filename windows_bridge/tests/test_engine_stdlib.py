@@ -38,28 +38,58 @@ def _ensure_pydantic_shim_for_unit_tests() -> None:
 
     mod = types.ModuleType("pydantic")
 
+    class _FieldSpec:
+        def __init__(self, default=None, default_factory=None, gt=None, ge=None, le=None):
+            self.default = default
+            self.default_factory = default_factory
+            self.gt = gt
+            self.ge = ge
+            self.le = le
+
     class _BaseModel:
         model_fields: dict = {}
+        _field_specs: dict = {}
 
         def __init__(self, **kwargs):
+            for fname, spec in self._field_specs.items():
+                if fname not in kwargs:
+                    val = spec.default_factory() if spec.default_factory is not None else spec.default
+                    setattr(self, fname, val)
             for k, v in kwargs.items():
+                spec = self._field_specs.get(k)
+                if spec is not None and v is not None and isinstance(v, (int, float)):
+                    if spec.gt is not None and not (v > spec.gt):
+                        raise ValueError(f"{k} must be > {spec.gt}, got {v}")
+                    if spec.ge is not None and not (v >= spec.ge):
+                        raise ValueError(f"{k} must be >= {spec.ge}, got {v}")
+                    if spec.le is not None and not (v <= spec.le):
+                        raise ValueError(f"{k} must be <= {spec.le}, got {v}")
                 setattr(self, k, v)
 
         def __init_subclass__(cls, **kwargs):
             super().__init_subclass__(**kwargs)
             ann = {}
+            specs = {}
             for base in reversed(cls.__mro__):
                 ann.update(getattr(base, "__annotations__", {}))
-            cls.model_fields = ann
+                specs.update(getattr(base, "_field_specs", {}))
             for k in ann:
-                if not hasattr(cls, k):
+                if k in cls.__dict__:
+                    attr_val = cls.__dict__[k]
+                    if isinstance(attr_val, _FieldSpec):
+                        specs[k] = attr_val
+                        resolved = attr_val.default_factory() if attr_val.default_factory is not None else attr_val.default
+                        setattr(cls, k, resolved)
+                elif not hasattr(cls, k):
                     setattr(cls, k, None)
+            cls.model_fields = ann
+            cls._field_specs = specs
 
         def model_dump(self):
             return {k: getattr(self, k, None) for k in self.model_fields}
 
-    def _field(*args, default=None, default_factory=None, **kwargs):
-        return default_factory() if default_factory is not None else default
+    def _field(*args, default=None, default_factory=None, gt=None, ge=None, le=None, **kwargs):
+        return _FieldSpec(default=default, default_factory=default_factory, gt=gt, ge=ge, le=le)
 
     def _field_validator(*args, **kwargs):
         def _dec(fn):
@@ -200,7 +230,10 @@ class MockMT5Gateway:
             "EURUSD": QuoteSnapshot("EURUSD", "EURUSD", 1.08400, 1.08412, 12.0, 5, now, self.specs["EURUSD"]),
             "GBPUSD": QuoteSnapshot("GBPUSD", "GBPUSD", 1.26500, 1.26515, 15.0, 5, now, self.specs["GBPUSD"]),
         }
-        self.candles = {sym: self._make_candles(now, bullish=True) for sym in SUPPORTED_INSTRUMENTS}
+        self.candles = {
+            sym: self._make_candles(now, bullish=(sym != "EURUSD"), symbol=sym)
+            for sym in SUPPORTED_INSTRUMENTS
+        }
         self.positions: list[PositionSnapshot] = []
         self.pending_orders: list[OrderSnapshot] = []
         self.deals: list[DealSnapshot] = []
@@ -210,26 +243,38 @@ class MockMT5Gateway:
         self.next_ticket = 90001
 
     @staticmethod
-    def _make_candles(now: int, bullish: bool = True) -> list[CandleSnapshot]:
+    def _make_candles(now: int, bullish: bool = True, symbol: str = "XAUUSD") -> list[CandleSnapshot]:
         rows = []
-        p = 2650.0
+        sym = symbol.upper().strip()
+        if sym == "EURUSD":
+            scale, digits, anchor = 0.0002, 5, 1.08400
+            p = (anchor - 0.00520) if bullish else (anchor + 0.00520)
+        elif sym == "GBPUSD":
+            scale, digits, anchor = 0.0002, 5, 1.26500
+            p = (anchor - 0.00520) if bullish else (anchor + 0.00520)
+        elif sym == "BTCUSD":
+            scale, digits, anchor = 30.0, 2, 94100.00
+            p = (anchor - 780.0) if bullish else (anchor + 780.0)
+        else:
+            scale, digits = 1.0, 2
+            p = 2650.0 if bullish else 2700.0
         sign = 1.0 if bullish else -1.0
         for i in range(120):
             if i >= 118:
-                step = 1.2 * sign
+                step = 1.2 * scale * sign
             elif i % 2 == 1:
-                step = -0.85 * sign
+                step = -0.85 * scale * sign
             else:
-                step = 1.25 * sign
+                step = 1.25 * scale * sign
             o = p
             c = p + step
             rows.append(
                 CandleSnapshot(
                     time=now - ((120 - i) * 60),
-                    open=round(o, 2),
-                    high=round(max(o, c) + 0.5, 2),
-                    low=round(min(o, c) - 0.4, 2),
-                    close=round(c, 2),
+                    open=round(o, digits),
+                    high=round(max(o, c) + (0.5 * scale), digits),
+                    low=round(min(o, c) - (0.4 * scale), digits),
+                    close=round(c, digits),
                     tick_volume=150 + i,
                 )
             )
@@ -795,6 +840,17 @@ class BridgeEngineStdlibTests(unittest.TestCase):
         runtime.auto_execute_claimed_signals_once()
         self.assertEqual(len(gw.sent_orders), 1)
         self.assertEqual(gw.sent_orders[0]["symbol"], "XAUUSD")
+        sig_id = sigs[0].signal_id
+        self.assertEqual(self.db.get_signal(sig_id)["status"], "EXECUTED")
+
+        # Repeated auto-exec tick & restarted runtime on same DB must NOT double-execute
+        runtime.auto_execute_claimed_signals_once()
+        self.assertEqual(len(gw.sent_orders), 1)
+        restarted = BridgeRuntime(self.settings, gw, self.db, broadcaster=RecordingBroadcaster())
+        restarted.try_auto_enable_demo_execution("restart_check")
+        restarted.scan_once()
+        restarted.auto_execute_claimed_signals_once()
+        self.assertEqual(len(gw.sent_orders), 1)
 
     def test_switching_safety_blocks_positions_pending_unresolved_and_persists_restart(self) -> None:
         gw = MockMT5Gateway()
@@ -906,6 +962,138 @@ class BridgeEngineStdlibTests(unittest.TestCase):
         self.assertFalse(runtime_live.try_auto_enable_demo_execution("unit_test_live"))
         self.assertFalse(runtime_live.execution_enabled)
         db_live.close()
+
+    def test_price_integrity_rejects_mismatched_candles_and_non_positive_stops(self) -> None:
+        now = int(time.time())
+        gw = MockMT5Gateway()
+        broadcaster = RecordingBroadcaster()
+        runtime = BridgeRuntime(self.settings, gw, self.db, broadcaster=broadcaster)
+        runtime.select_instrument("EURUSD")
+        runtime.scanning_enabled = True
+
+        # Mismatched XAUUSD-scale candles (~2650) with EURUSD quote (~1.084) MUST NOT create stop_loss=-1.86229
+        gw.candles["EURUSD"] = gw._make_candles(now, bullish=True, symbol="XAUUSD")
+        bad_sigs = runtime.scan_once()
+        self.assertEqual(bad_sigs, [])
+        self.assertTrue(runtime.scanning_enabled)
+        self.assertIsNotNone(runtime.scanner.last_rejection_reason)
+        items, total = self.db.list_signals(symbol="EURUSD")
+        self.assertEqual(total, 0)
+        self.assertEqual(items, [])
+
+        # Extreme stops_level that would produce negative SL must reject safely without silent SL clamping
+        gw.candles["EURUSD"] = gw._make_candles(now, bullish=True, symbol="EURUSD")
+        gw.specs["EURUSD"] = SymbolSpecSnapshot("EURUSD", "EURUSD", True, 5, 0.00001, 12.0, 100000.0, 0.01, 50.0, 0.01, 0.00001, 1.0, 200000, "FULL", True)
+        gw.quotes["EURUSD"] = QuoteSnapshot("EURUSD", "EURUSD", 1.08400, 1.08412, 12.0, 5, now, gw.specs["EURUSD"])
+        extreme_sigs = runtime.scan_once()
+        self.assertEqual(extreme_sigs, [])
+        self.assertTrue(runtime.scanning_enabled)
+
+        # Restoring valid specs & EURUSD candles succeeds cleanly with positive valid SL/TP
+        gw.specs["EURUSD"] = SymbolSpecSnapshot("EURUSD", "EURUSD", True, 5, 0.00001, 12.0, 100000.0, 0.01, 50.0, 0.01, 0.00001, 1.0, 5, "FULL", True)
+        gw.quotes["EURUSD"] = QuoteSnapshot("EURUSD", "EURUSD", 1.08400, 1.08412, 12.0, 5, now, gw.specs["EURUSD"])
+        good_sigs = runtime.scan_once()
+        self.assertGreaterEqual(len(good_sigs), 1)
+        s = good_sigs[0]
+        self.assertGreater(s.entry_price, 0.0)
+        self.assertGreater(s.stop_loss, 0.0)
+        self.assertGreater(s.take_profit, 0.0)
+        self.assertLess(s.stop_loss, s.entry_price)
+        self.assertGreater(s.take_profit, s.entry_price)
+
+    def test_disconnect_alert_wording_restart_isolation_and_switch_events(self) -> None:
+        now = int(time.time())
+        gw = MockMT5Gateway()
+        broadcaster = RecordingBroadcaster()
+        runtime = BridgeRuntime(self.settings, gw, self.db, broadcaster=broadcaster)
+
+        # Unrelated alert must not suppress CRITICAL disconnect alert
+        runtime.emit_alert("WARNING", "WARNING", "risk_monitor", "Spread notice", "unrelated_spread_1", symbol="XAUUSD", now_epoch=now)
+        runtime.evaluate_telemetry_alerts(now_epoch=now)
+
+        gw.terminal.connected = False
+        gw.terminal.last_error = "Terminal link lost"
+        runtime.evaluate_telemetry_alerts(now_epoch=now + 1)
+        runtime.evaluate_telemetry_alerts(now_epoch=now + 2)
+
+        alerts, _ = self.db.list_alerts(severity="CRITICAL")
+        disc_alerts = [a for a in alerts if "disconnected" in a["message"].lower()]
+        self.assertEqual(len(disc_alerts), 1)
+        self.assertIn("Terminal link lost", disc_alerts[0]["message"])
+
+        # Same-second restart on same DB must still emit a fresh disconnect alert on reconnect->disconnect
+        runtime2 = BridgeRuntime(self.settings, gw, self.db, broadcaster=RecordingBroadcaster())
+        gw.terminal.connected = True
+        gw.terminal.last_error = None
+        runtime2.evaluate_telemetry_alerts(now_epoch=now + 3)
+        gw.terminal.connected = False
+        gw.terminal.last_error = "Bridge socket closed"
+        runtime2.evaluate_telemetry_alerts(now_epoch=now + 4)
+        alerts_after, _ = self.db.list_alerts(severity="CRITICAL")
+        disc_after = [a for a in alerts_after if "disconnected" in a["message"].lower()]
+        self.assertEqual(len(disc_after), 2)
+
+        # Switch emits BOTH instrument_changed AND alert onto broadcaster + audit event
+        gw.terminal.connected = True
+        gw.terminal.last_error = None
+        bc_switch = RecordingBroadcaster()
+        rt_sw = BridgeRuntime(self.settings, gw, self.db, broadcaster=bc_switch)
+        rt_sw.select_instrument("GBPUSD")
+        ev_types = [t for t, _ in bc_switch.events]
+        self.assertIn("instrument_changed", ev_types)
+        self.assertIn("alert", ev_types)
+
+    def test_ambiguous_execution_blocks_retry_until_deal_reconciled_and_dedups_restart(self) -> None:
+        class AmbiguousOnlyGateway(MockMT5Gateway):
+            def __init__(self) -> None:
+                super().__init__()
+                self.calls = 0
+
+            def send_market_order(self, broker_symbol, direction, volume, price, sl, tp, comment):
+                self.calls += 1
+                return ExecutionResult(False, 10012, "RETCODE_10012_AMBIGUOUS", None, None, None, "Timeout", ambiguous=True)
+
+        now = int(time.time())
+        gw = AmbiguousOnlyGateway()
+        runtime = BridgeRuntime(self.settings, gw, self.db, broadcaster=RecordingBroadcaster())
+        self.assertTrue(runtime.try_auto_enable_demo_execution("unit_test"))
+
+        with self.assertRaises(Exception) as ctx1:
+            runtime.execute_order_sync(
+                OrderExecuteRequest(symbol="XAUUSD", direction="BUY", volume=0.01, stop_loss=2694.0, take_profit=2714.0)
+            )
+        self.assertEqual(getattr(ctx1.exception, "status_code", None), 409)
+        self.assertEqual(gw.calls, 1)
+
+        # Retry MUST be blocked without calling send_market_order again
+        with self.assertRaises(Exception) as ctx2:
+            runtime.execute_order_sync(
+                OrderExecuteRequest(symbol="XAUUSD", direction="BUY", volume=0.01, stop_loss=2694.0, take_profit=2714.0)
+            )
+        self.assertEqual(getattr(ctx2.exception, "status_code", None), 409)
+        self.assertEqual(gw.calls, 1)
+
+        intents = self.db.get_recent_intents(5)
+        gw.deals.append(
+            DealSnapshot(
+                deal_id=88101,
+                order_id=77101,
+                symbol="XAUUSD",
+                direction="BUY",
+                volume=0.01,
+                entry_price=2700.20,
+                exit_price=2704.00,
+                profit=38.0,
+                commission=0.0,
+                swap=0.0,
+                close_time=now,
+                comment=intents[0]["comment"],
+            )
+        )
+        rec = runtime.reconcile_unresolved_intents(now_epoch=now)
+        self.assertEqual(rec.resolved_count, 1)
+        self.assertEqual(rec.remaining_ambiguous, 0)
+        self.assertEqual(self.db.get_recent_intents(5)[0]["status"], "RECONCILED_FILLED")
 
 
 if __name__ == "__main__":

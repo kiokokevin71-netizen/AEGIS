@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+import math
 import time
 from typing import Any, Dict, List, Optional, Tuple
 
@@ -265,12 +266,17 @@ def validate_order_safety(
             f"Total exposure {aggregate_lots:.2f} lots exceeds max {settings.max_total_exposure_lots:.2f} lots."
         )
 
+    if not math.isfinite(quote.bid) or not math.isfinite(quote.ask) or quote.bid <= 0.0 or quote.ask <= 0.0 or quote.ask < quote.bid:
+        reasons.append(f"Invalid market quote prices for {spec.broker_symbol}: bid={quote.bid}, ask={quote.ask}.")
+
     # Entry, Stop-Loss, Take-Profit validation
     entry = quote.ask if req.direction == "BUY" else quote.bid
     min_stop_dist = max(spec.stops_level * spec.point, spec.point * 2.0)
 
     if req.stop_loss is None:
         reasons.append("Stop-loss is mandatory for all automated or validated orders.")
+    elif not math.isfinite(req.stop_loss) or req.stop_loss <= 0.0:
+        reasons.append(f"Invalid stop-loss {req.stop_loss}: must be strictly positive (> 0).")
     else:
         if req.direction == "BUY":
             if req.stop_loss >= entry - min_stop_dist:
@@ -284,11 +290,13 @@ def validate_order_safety(
                 )
 
     if req.take_profit is not None:
-        if req.direction == "BUY" and req.take_profit <= entry + min_stop_dist:
+        if not math.isfinite(req.take_profit) or req.take_profit <= 0.0:
+            reasons.append(f"Invalid take-profit {req.take_profit}: must be strictly positive (> 0).")
+        elif req.direction == "BUY" and req.take_profit <= entry + min_stop_dist:
             reasons.append(
                 f"Invalid BUY take-profit {req.take_profit:.{spec.digits}f}: must be above Ask {entry:.{spec.digits}f}."
             )
-        if req.direction == "SELL" and req.take_profit >= entry - min_stop_dist:
+        elif req.direction == "SELL" and req.take_profit >= entry - min_stop_dist:
             reasons.append(
                 f"Invalid SELL take-profit {req.take_profit:.{spec.digits}f}: must be below Bid {entry:.{spec.digits}f}."
             )
@@ -398,6 +406,7 @@ class SignalScanner:
         self._selected_instrument: str = validate_single_instrument(settings.selected_instrument)
         self._lock_generation: int = max(1, int(lock_generation))
         self._seen_signal_keys: Dict[str, int] = {}
+        self.last_rejection_reason: Optional[str] = None
 
     @property
     def selected_instrument(self) -> str:
@@ -416,6 +425,7 @@ class SignalScanner:
         self._selected_instrument = validate_single_instrument(selected_instrument)
         self._lock_generation = max(1, int(lock_generation))
         self._seen_signal_keys = dict(known_keys or {})
+        self.last_rejection_reason = None
 
     def seed_seen_keys(self, keys: Dict[str, int]) -> None:
         if keys:
@@ -428,6 +438,7 @@ class SignalScanner:
         timeframe: str = "M1",
         now_epoch: Optional[int] = None,
     ) -> Optional[SignalItem]:
+        self.last_rejection_reason = None
         now = now_epoch if now_epoch is not None else int(time.time())
         if quote is None:
             return None
@@ -436,6 +447,18 @@ class SignalScanner:
             return None
         if not quote.spec.available or quote.spec.trade_mode == "DISABLED":
             return None
+        if (
+            not math.isfinite(quote.bid)
+            or not math.isfinite(quote.ask)
+            or quote.bid <= 0.0
+            or quote.ask <= 0.0
+            or quote.ask < quote.bid
+        ):
+            self.last_rejection_reason = (
+                f"Rejected {req_sym} scan: invalid live quote bid={quote.bid}, ask={quote.ask}."
+            )
+            return None
+
         quote_age = max(0, now - quote.tick_epoch)
         if quote_age > self._settings.max_quote_age_sec:
             return None
@@ -444,10 +467,27 @@ class SignalScanner:
         if len(candles) < 55:
             return None
 
+        for c in candles[-55:]:
+            vals = (c.open, c.high, c.low, c.close)
+            if not all(math.isfinite(v) and v > 0.0 for v in vals) or c.high < c.low:
+                self.last_rejection_reason = (
+                    f"Rejected {req_sym} scan: non-positive or malformed OHLC candle at epoch {c.time}."
+                )
+                return None
+
         last_candle = candles[-1]
         prev_candle = candles[-2]
         if max(0, now - last_candle.time) > 300:
             # Avoid generating stale signals on closed weekend/idle feeds
+            return None
+
+        mid = (quote.bid + quote.ask) * 0.5
+        close_diff_ratio = abs(last_candle.close - mid) / max(mid, 1e-12)
+        if close_diff_ratio > 0.15:
+            self.last_rejection_reason = (
+                f"Rejected {req_sym} scan: candle close {last_candle.close} diverges "
+                f"{close_diff_ratio * 100:.1f}% from live mid {mid}."
+            )
             return None
 
         closes = [c.close for c in candles]
@@ -456,7 +496,19 @@ class SignalScanner:
         ema50 = _ema_series(closes, 50)[-1]
         atr = _atr_latest(candles, 14)
         rsi = _rsi_latest(closes, 14)
-        if atr is None or atr <= 0.0 or rsi is None:
+        if (
+            atr is None
+            or not math.isfinite(atr)
+            or atr <= 0.0
+            or rsi is None
+            or not math.isfinite(rsi)
+        ):
+            return None
+
+        if atr > mid * 0.25:
+            self.last_rejection_reason = (
+                f"Rejected {req_sym} scan: ATR(14)={atr} exceeds 25% sanity bound for mid={mid}."
+            )
             return None
 
         body = abs(last_candle.close - last_candle.open)
@@ -470,13 +522,47 @@ class SignalScanner:
         dedup_key = f"{quote.requested_symbol}:{timeframe}:{direction}:{last_candle.time}"
         if dedup_key in self._seen_signal_keys:
             return None
-        self._seen_signal_keys[dedup_key] = now
 
-        entry = quote.ask if direction == "BUY" else quote.bid
-        sl_dist = max(atr * 1.5, quote.spec.stops_level * quote.spec.point * 1.5)
+        digits = max(0, int(quote.digits))
+        point = quote.spec.point if quote.spec.point and quote.spec.point > 0.0 else (10.0 ** (-digits))
+        tick = quote.spec.tick_size if quote.spec.tick_size and quote.spec.tick_size > 0.0 else point
+
+        def _quantize(val: float) -> float:
+            if tick > 0.0:
+                val = round(val / tick) * tick
+            return round(val, digits)
+
+        entry = _quantize(quote.ask if direction == "BUY" else quote.bid)
+        min_stop_dist = max(float(quote.spec.stops_level) * point, point * 2.0, tick)
+        sl_dist = max(atr * 1.5, min_stop_dist * 1.5)
         tp_dist = sl_dist * 1.8
-        sl = round(entry - sl_dist if direction == "BUY" else entry + sl_dist, quote.digits)
-        tp = round(entry + tp_dist if direction == "BUY" else entry - tp_dist, quote.digits)
+        sl = _quantize(entry - sl_dist if direction == "BUY" else entry + sl_dist)
+        tp = _quantize(entry + tp_dist if direction == "BUY" else entry - tp_dist)
+
+        if not all(math.isfinite(v) and v > 0.0 for v in (entry, sl, tp)):
+            self.last_rejection_reason = (
+                f"Rejected invalid {direction} signal on {req_sym}: non-positive price values "
+                f"(entry={entry}, sl={sl}, tp={tp})."
+            )
+            return None
+
+        eps = point * 0.1
+        if direction == "BUY":
+            if sl >= entry - min_stop_dist + eps or tp <= entry + min_stop_dist - eps:
+                self.last_rejection_reason = (
+                    f"Rejected invalid BUY signal on {req_sym}: entry={entry:.{digits}f}, "
+                    f"sl={sl:.{digits}f}, tp={tp:.{digits}f}, min_stop_dist={min_stop_dist:.{digits}f}."
+                )
+                return None
+        else:
+            if sl <= entry + min_stop_dist - eps or tp >= entry - min_stop_dist + eps:
+                self.last_rejection_reason = (
+                    f"Rejected invalid SELL signal on {req_sym}: entry={entry:.{digits}f}, "
+                    f"sl={sl:.{digits}f}, tp={tp:.{digits}f}, min_stop_dist={min_stop_dist:.{digits}f}."
+                )
+                return None
+
+        self._seen_signal_keys[dedup_key] = now
         rr = round(abs(tp - entry) / max(abs(entry - sl), 1e-9), 2)
 
         trend_strength = min(0.25, (abs(ema9 - ema21) / max(atr, 1e-9)) * 0.15)
@@ -486,7 +572,7 @@ class SignalScanner:
 
         regime = "STRONG_BULLISH" if direction == "BUY" else "STRONG_BEARISH"
         rationale = (
-            f"EMA9/21/50 aligned {direction}, RSI(14)={rsi:.1f}, ATR(14)={atr:.{quote.digits}f}, "
+            f"EMA9/21/50 aligned {direction}, RSI(14)={rsi:.1f}, ATR(14)={atr:.{digits}f}, "
             f"Spread={quote.spread_points:.1f} pts."
         )
         expires_epoch = now + self._settings.signal_ttl_sec
@@ -496,7 +582,7 @@ class SignalScanner:
             symbol=quote.requested_symbol,
             timeframe=timeframe,
             direction=direction,
-            entry_price=round(entry, quote.digits),
+            entry_price=entry,
             stop_loss=sl,
             take_profit=tp,
             risk_reward_ratio=rr,
@@ -509,11 +595,11 @@ class SignalScanner:
             expires_epoch=expires_epoch,
             execution_status="DETECTED",
             status="DETECTED",
-            ema9=round(ema9, quote.digits),
-            ema21=round(ema21, quote.digits),
-            ema50=round(ema50, quote.digits),
+            ema9=round(ema9, digits),
+            ema21=round(ema21, digits),
+            ema50=round(ema50, digits),
             rsi14=round(rsi, 2),
-            atr14=round(atr, quote.digits),
+            atr14=round(atr, digits),
             spread_points=round(quote.spread_points, 2),
             quote_age_sec=quote_age,
             validation_passed=None,

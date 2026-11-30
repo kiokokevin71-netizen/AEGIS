@@ -206,7 +206,7 @@ class AegisGeminiAndAppCheckTest {
     fun `configureAppCheck uses Recaptcha without Intent secret and Debug provider with Intent secret`() {
         val persistenceKey = FirebaseApp.getInstance().persistenceKey
         context.getSharedPreferences("aegis_appcheck_meta", Context.MODE_PRIVATE)
-            .edit().clear().commit()
+            .edit().putBoolean("explicit_debug_secret_installed", true).commit()
         context.getSharedPreferences("com.google.firebase.appcheck.debug.store.$persistenceKey", Context.MODE_PRIVATE)
             .edit().putString("com.google.firebase.appcheck.debug.DEBUG_SECRET", "stale-unregistered-uuid").commit()
 
@@ -385,5 +385,33 @@ class AegisGeminiAndAppCheckTest {
         val quotaLast = collectInsight(quotaRepo).last() as AiInsightState.Error
         assertEquals(1, quotaCalls)
         assertFalse(quotaLast.isRetryableError)
+    }
+
+    @Test
+    fun `app check Too many attempts error skips network token probe and surfaces cooldown guidance`() = runBlocking {
+        configureAppCheck(context, null)
+        var networkProbeCalled = false
+        var calls = 0
+        val repo = GeminiAnalystRepository(
+            context = context,
+            textClient = GeminiTextStreamClient { _ ->
+                flow {
+                    calls++
+                    throw IllegalStateException("HTTP 403 App Check token error: Too many attempts.")
+                }
+            },
+            appCheckProbe = {
+                networkProbeCalled = true
+                null
+            },
+            delayFn = {}
+        )
+
+        val err = collectInsight(repo).last() as AiInsightState.Error
+        assertEquals(1, calls)
+        assertFalse(err.isRetryableError)
+        assertFalse(networkProbeCalled)
+        assertTrue(err.message.contains("Too many attempts"))
+        assertTrue(err.message.contains("RecaptchaAppCheckProviderFactory"))
     }
 }

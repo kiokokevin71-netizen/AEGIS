@@ -31,30 +31,48 @@ from app.mt5_adapter import (
 )
 
 
-def _make_trending_candles(count: int = 120, now: Optional[int] = None, bullish: bool = True) -> List[CandleSnapshot]:
+def _make_trending_candles(
+    count: int = 120,
+    now: Optional[int] = None,
+    bullish: bool = True,
+    symbol: str = "XAUUSD",
+) -> List[CandleSnapshot]:
     base_now = now if now is not None else int(time.time())
     start_ts = base_now - (count * 60)
+    sym = symbol.upper().strip()
+    if sym == "EURUSD":
+        scale, digits, anchor = 0.0002, 5, 1.08400
+        price = (anchor - 0.00520) if bullish else (anchor + 0.00520)
+    elif sym == "GBPUSD":
+        scale, digits, anchor = 0.0002, 5, 1.26500
+        price = (anchor - 0.00520) if bullish else (anchor + 0.00520)
+    elif sym == "BTCUSD":
+        scale, digits, anchor = 30.0, 2, 94100.00
+        price = (anchor - 780.0) if bullish else (anchor + 780.0)
+    else:
+        scale, digits = 1.0, 2
+        price = 2600.0 if bullish else 2700.0
+
     candles: List[CandleSnapshot] = []
-    price = 2600.0 if bullish else 2700.0
     sign = 1.0 if bullish else -1.0
     for i in range(count):
         if i >= count - 2:
-            step = 1.2 * sign
+            step = 1.2 * scale * sign
         elif i % 2 == 1:
-            step = -0.85 * sign
+            step = -0.85 * scale * sign
         else:
-            step = 1.25 * sign
+            step = 1.25 * scale * sign
         o = price
         c = price + step
-        h = max(o, c) + 0.6
-        l = min(o, c) - 0.6
+        h = max(o, c) + (0.6 * scale)
+        l = min(o, c) - (0.6 * scale)
         candles.append(
             CandleSnapshot(
                 time=start_ts + (i * 60),
-                open=round(o, 2),
-                high=round(h, 2),
-                low=round(l, 2),
-                close=round(c, 2),
+                open=round(o, digits),
+                high=round(h, digits),
+                low=round(l, digits),
+                close=round(c, digits),
                 tick_volume=150 + i,
             )
         )
@@ -202,8 +220,10 @@ class FakeMT5Gateway:
             ),
         }
         self.candles_m1: Dict[str, List[CandleSnapshot]] = {
-            "XAUUSD": _make_trending_candles(120, now, bullish=True),
-            "EURUSD": _make_trending_candles(120, now, bullish=False),
+            "XAUUSD": _make_trending_candles(120, now, bullish=True, symbol="XAUUSD"),
+            "EURUSD": _make_trending_candles(120, now, bullish=False, symbol="EURUSD"),
+            "GBPUSD": _make_trending_candles(120, now, bullish=True, symbol="GBPUSD"),
+            "BTCUSD": _make_trending_candles(120, now, bullish=True, symbol="BTCUSD"),
         }
         self.positions: List[PositionSnapshot] = [
             PositionSnapshot(
@@ -292,8 +312,8 @@ class FakeMT5Gateway:
             self.candle_queries = []
         self.candle_queries.append(broker_symbol)
         rows = self.candles_m1.get(broker_symbol, [])
-        if not rows and broker_symbol in ("BTCUSD", "GBPUSD"):
-            rows = _make_trending_candles(120, int(time.time()), bullish=True)
+        if not rows and broker_symbol in ("BTCUSD", "GBPUSD", "EURUSD", "XAUUSD"):
+            rows = _make_trending_candles(120, int(time.time()), bullish=True, symbol=broker_symbol)
         return rows[-count:] if rows else []
 
     def get_positions(self) -> List[PositionSnapshot]:
@@ -682,6 +702,7 @@ def test_signal_claiming_concurrency_expiry_and_restart_dedup():
         expected_broker="Deriv.com Limited",
         execution_enabled_default=False,
         scanning_enabled_default=False,
+        auto_execute_signals=False,
         max_risk_per_trade_pct=1.0,
         max_total_open_risk_pct=3.0,
         db_path=db_path,
@@ -836,6 +857,9 @@ def test_ambiguous_execution_blocks_retry_until_reconciled():
     settings = BridgeSettings(
         bridge_token="super-secret-bridge-token-1234",
         expected_broker="Deriv.com Limited",
+        execution_enabled_default=False,
+        scanning_enabled_default=False,
+        auto_execute_signals=False,
         reconcile_grace_sec=1,
         db_path=db_path,
     )
@@ -873,6 +897,9 @@ def test_signals_detail_alerts_lifecycle_and_ws_auth():
     settings = BridgeSettings(
         bridge_token="super-secret-bridge-token-1234",
         expected_broker="Deriv.com Limited",
+        execution_enabled_default=False,
+        scanning_enabled_default=False,
+        auto_execute_signals=False,
         reconcile_grace_sec=300,
         db_path=db_path,
     )
@@ -1057,9 +1084,25 @@ def test_single_instrument_hard_lock_endpoints_isolation_and_safe_switching():
             assert sw_body["selected_instrument"] == "BTCUSD"
             assert sw_body["instrument_lock_generation"] == 2
 
-            event = ws.receive_json()
-            assert event["type"] == "instrument_changed"
-            assert event["data"]["selected_instrument"] == "BTCUSD"
+            received_events = []
+            for _ in range(5):
+                msg = ws.receive_json()
+                received_events.append(msg)
+                has_switch = any(m["type"] == "instrument_changed" for m in received_events)
+                has_alert = any(
+                    m["type"] == "alert" and "BTCUSD" in str(m.get("data", {}).get("message", ""))
+                    for m in received_events
+                )
+                if has_switch and has_alert:
+                    break
+
+            switch_events = [m for m in received_events if m["type"] == "instrument_changed"]
+            assert len(switch_events) >= 1
+            assert switch_events[0]["data"]["selected_instrument"] == "BTCUSD"
+            assert any(
+                m["type"] == "alert" and "switched to BTCUSD" in str(m.get("data", {}).get("message", ""))
+                for m in received_events
+            )
 
         # Old XAUUSD signal is archived & excluded from active feed + blocked from detail/execution
         assert client.get("/signals?scan_now=false", headers=AUTH_HEADER).json() == []
@@ -1092,6 +1135,186 @@ def test_single_instrument_hard_lock_endpoints_isolation_and_safe_switching():
         btc_sigs = client.get("/signals?scan_now=true", headers=AUTH_HEADER).json()
         assert all(s["symbol"] == "BTCUSD" and s["instrument_lock_generation"] == 2 for s in btc_sigs)
         assert set(gw.candle_queries) == {"BTCUSD"}
+
+
+def test_scanner_price_integrity_rejects_corrupt_candles_and_validates_eurusd_switch():
+    tmp_dir = tempfile.mkdtemp(prefix="aegis_price_integrity_")
+    db_path = os.path.join(tmp_dir, "price_integrity.db")
+    settings = BridgeSettings(
+        bridge_token="super-secret-bridge-token-1234",
+        expected_broker="Deriv.com Limited",
+        execution_enabled_default=False,
+        scanning_enabled_default=False,
+        auto_execute_signals=False,
+        scan_interval_sec=60.0,
+        db_path=db_path,
+    )
+    gw = FakeMT5Gateway()
+    gw.positions.clear()
+    gw.orders.clear()
+    # Inject wrong-scale gold candles (~2700) into EURUSD (~1.084) which previously caused stop_loss=-1.86229
+    gw.candles_m1["EURUSD"] = _make_trending_candles(120, int(time.time()), bullish=True, symbol="XAUUSD")
+    db = BridgeDatabase(db_path)
+    app = create_app(settings=settings, gateway=gw, db=db)
+
+    with TestClient(app) as client:
+        sw = client.post("/instrument/select", headers=AUTH_HEADER, json={"instrument": "EURUSD"})
+        assert sw.status_code == 200
+        client.post("/control/start", headers=AUTH_HEADER, json={"start_scanning": True, "authorize_demo_execution": False})
+
+        # Mismatched candle scale must be rejected safely without persisting negative SL and scanner stays running
+        bad_sigs = client.get("/signals?scan_now=true", headers=AUTH_HEADER).json()
+        assert bad_sigs == []
+        health = client.get("/health").json()
+        assert health["scanning_enabled"] is True
+
+        # Replace with valid EURUSD-scaled candles -> generates valid strictly-positive SELL SL/TP
+        gw.candles_m1["EURUSD"] = _make_trending_candles(120, int(time.time()), bullish=False, symbol="EURUSD")
+        eur_sigs = client.get("/signals?scan_now=true", headers=AUTH_HEADER).json()
+        assert len(eur_sigs) >= 1
+        sig = eur_sigs[0]
+        assert sig["symbol"] == "EURUSD"
+        assert sig["entry_price"] > 0.0
+        assert sig["stop_loss"] > 0.0
+        assert sig["take_profit"] > 0.0
+        if sig["direction"] == "BUY":
+            assert sig["stop_loss"] < sig["entry_price"] < sig["take_profit"]
+        else:
+            assert sig["take_profit"] < sig["entry_price"] < sig["stop_loss"]
+
+
+def test_auto_execution_runs_once_and_prevents_double_execution_across_restart_and_retry():
+    tmp_dir = tempfile.mkdtemp(prefix="aegis_auto_exec_dedup_")
+    db_path = os.path.join(tmp_dir, "auto_exec_dedup.db")
+    settings = BridgeSettings(
+        bridge_token="super-secret-bridge-token-1234",
+        expected_broker="Deriv.com Limited",
+        execution_enabled_default=True,
+        scanning_enabled_default=True,
+        auto_execute_signals=True,
+        scan_interval_sec=60.0,
+        db_path=db_path,
+    )
+    gw = FakeMT5Gateway()
+    gw.positions.clear()
+    gw.orders.clear()
+    db = BridgeDatabase(db_path)
+    app = create_app(settings=settings, gateway=gw, db=db)
+
+    with TestClient(app) as client:
+        sigs = client.get("/signals?scan_now=true", headers=AUTH_HEADER).json()
+        assert len(sigs) >= 1
+        executed_sigs = [s for s in sigs if s["status"] == "EXECUTED"]
+        assert len(executed_sigs) == 1
+        assert len(gw.sent_orders) == 1
+        sig_id = executed_sigs[0]["signal_id"]
+
+        # Retrying the same executed signal must be rejected (409) without a second broker order
+        retry = client.post(
+            "/orders/execute",
+            headers=AUTH_HEADER,
+            json={
+                "symbol": "XAUUSD",
+                "direction": executed_sigs[0]["direction"],
+                "volume": 0.01,
+                "stop_loss": executed_sigs[0]["stop_loss"],
+                "take_profit": executed_sigs[0]["take_profit"],
+                "signal_id": sig_id,
+            },
+        )
+        assert retry.status_code == 409
+        assert len(gw.sent_orders) == 1
+
+    # Restart on the same SQLite database must NOT re-execute the signal
+    db2 = BridgeDatabase(db_path)
+    app2 = create_app(settings=settings, gateway=gw, db=db2)
+    with TestClient(app2) as client2:
+        sigs2 = client2.get("/signals?scan_now=true", headers=AUTH_HEADER).json()
+        assert any(s["signal_id"] == sig_id and s["status"] == "EXECUTED" for s in sigs2)
+        assert len(gw.sent_orders) == 1
+
+
+def test_ambiguous_response_without_fill_blocks_retry_until_history_reconciliation():
+    class DelayedDealGateway(FakeMT5Gateway):
+        def __init__(self) -> None:
+            super().__init__()
+            self.calls = 0
+
+        def send_market_order(self, broker_symbol, direction, volume, price, sl, tp, comment):
+            self.calls += 1
+            self.sent_orders.append({"symbol": broker_symbol, "direction": direction, "comment": comment})
+            return ExecutionResult(False, 10012, "RETCODE_10012_AMBIGUOUS", None, None, None, "Network drop", ambiguous=True)
+
+    tmp_dir = tempfile.mkdtemp(prefix="aegis_ambig_lock_")
+    db_path = os.path.join(tmp_dir, "ambig_lock.db")
+    settings = BridgeSettings(
+        bridge_token="super-secret-bridge-token-1234",
+        expected_broker="Deriv.com Limited",
+        execution_enabled_default=False,
+        scanning_enabled_default=False,
+        auto_execute_signals=False,
+        reconcile_grace_sec=300,
+        db_path=db_path,
+    )
+    gw = DelayedDealGateway()
+    gw.positions.clear()
+    gw.orders.clear()
+    db = BridgeDatabase(db_path)
+    app = create_app(settings=settings, gateway=gw, db=db)
+
+    with TestClient(app) as client:
+        client.post(
+            "/control/start",
+            headers=AUTH_HEADER,
+            json={"start_scanning": True, "authorize_demo_execution": True, "confirmation_phrase": DEMO_AUTH_PHRASE},
+        )
+        res1 = client.post(
+            "/orders/execute",
+            headers=AUTH_HEADER,
+            json={"symbol": "XAUUSD", "direction": "BUY", "volume": 0.01, "stop_loss": 2694.0, "take_profit": 2714.0},
+        )
+        assert res1.status_code == 409
+        assert gw.calls == 1
+
+        # Blind retry must be blocked with 409 and MUST NOT invoke send_market_order again
+        res2 = client.post(
+            "/orders/execute",
+            headers=AUTH_HEADER,
+            json={"symbol": "XAUUSD", "direction": "BUY", "volume": 0.01, "stop_loss": 2694.0, "take_profit": 2714.0},
+        )
+        assert res2.status_code == 409
+        assert gw.calls == 1
+
+        # Switching instrument is also blocked while unresolved intent exists
+        sw = client.post("/instrument/select", headers=AUTH_HEADER, json={"instrument": "BTCUSD"})
+        assert sw.status_code == 409
+
+        # Broker confirms fill via history deal -> reconciliation clears unresolved lock cleanly
+        intents = client.get("/orders/intents", headers=AUTH_HEADER).json()
+        assert intents[0]["status"] == "AMBIGUOUS"
+        gw.deals.append(
+            DealSnapshot(
+                deal_id=99105,
+                order_id=77505,
+                symbol="XAUUSD",
+                direction="BUY",
+                volume=0.01,
+                entry_price=2702.25,
+                exit_price=2706.00,
+                profit=37.50,
+                commission=0.0,
+                swap=0.0,
+                close_time=int(time.time()),
+                comment=intents[0]["comment"],
+            )
+        )
+        rec = client.post("/orders/reconcile", headers=AUTH_HEADER).json()
+        assert rec["resolved_count"] == 1
+        assert rec["remaining_ambiguous"] == 0
+        intents_after = client.get("/orders/intents", headers=AUTH_HEADER).json()
+        assert intents_after[0]["status"] == "RECONCILED_FILLED"
+        assert gw.calls == 1
+
 
 
 

@@ -12,6 +12,7 @@ import com.example.domain.model.JournalEntry
 import com.example.domain.model.MarketQuote
 import com.example.domain.model.RiskStatus
 import com.example.security.AppCheckDiagnostics
+import com.example.security.inspectAppCheckConfig
 import com.example.security.probeAppCheckToken
 import com.google.firebase.Firebase
 import com.google.firebase.ai.GenerativeModel
@@ -234,6 +235,11 @@ class GeminiAnalystRepository(
                     (lower.contains("api") && lower.contains("disabled")) -> {
                     "Firebase AI Logic API is not enabled on this Firebase project yet. Accept Firebase AI Logic provisioning in AI Studio and rebuild."
                 }
+                lower.contains("too many attempts") -> {
+                    val diagNote = appCheckDiag?.diagnosticMessage
+                        ?: "App Check token exchange temporarily throttled."
+                    "Firebase App Check rate limit active (Too many attempts). Wait ~60 seconds before retrying. $diagNote"
+                }
                 lower.contains("app check") || lower.contains("appcheck") ||
                     lower.contains("attestation") || lower.contains("403") ||
                     lower.contains("permission_denied") || lower.contains("forbidden") -> {
@@ -430,10 +436,14 @@ class GeminiAnalystRepository(
                 }
                 attempt++
             } else {
-                val appCheckDiag = if (shouldProbeAppCheck(err)) {
-                    appCheckProbe()
-                } else {
-                    null
+                val errLower = buildCauseChain(err).lowercase(Locale.US)
+                val appCheckDiag = when {
+                    errLower.contains("too many attempts") -> {
+                        // Do not fire getAppCheckToken(false) again while rate-limited; inspect local config only.
+                        context?.let { runCatching { inspectAppCheckConfig(it) }.getOrNull() }
+                    }
+                    shouldProbeAppCheck(err) -> appCheckProbe()
+                    else -> null
                 }
                 val baseMsg = classifyFailure(err, appCheckDiag)
                 val finalMsg = if (retryable && attempt > 1) {
