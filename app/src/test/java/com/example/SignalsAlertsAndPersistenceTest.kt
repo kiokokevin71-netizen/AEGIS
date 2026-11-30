@@ -1,5 +1,8 @@
 package com.example
 
+import android.Manifest
+import android.app.Application
+import android.app.NotificationManager
 import android.content.Context
 import androidx.room.Room
 import androidx.sqlite.db.SupportSQLiteDatabase
@@ -12,6 +15,7 @@ import com.example.data.local.toDomain
 import com.example.data.local.toEntity
 import com.example.data.remote.AegisBridgeClient
 import com.example.domain.model.AegisAlert
+import com.example.util.AlertNotificationManager
 import com.example.domain.model.AlertCategory
 import com.example.domain.model.AlertDateFilter
 import com.example.domain.model.AlertSeverity
@@ -37,6 +41,7 @@ import org.junit.Before
 import org.junit.Test
 import org.junit.runner.RunWith
 import org.robolectric.RobolectricTestRunner
+import org.robolectric.Shadows
 import org.robolectric.annotation.Config
 import java.io.File
 import java.net.InetSocketAddress
@@ -251,7 +256,7 @@ class SignalsAlertsAndPersistenceTest {
         helperFactory.create(config).writableDatabase.close()
 
         val migratedDb = Room.databaseBuilder(context, AegisDatabase::class.java, dbFile.absolutePath)
-            .addMigrations(AegisDatabase.MIGRATION_2_3)
+            .addMigrations(AegisDatabase.MIGRATION_2_3, AegisDatabase.MIGRATION_3_4)
             .allowMainThreadQueries()
             .build()
 
@@ -288,7 +293,7 @@ class SignalsAlertsAndPersistenceTest {
     @Test
     fun `alerts survive restart, deduplicate reconnects, and stay persisted after acknowledgement`() {
         val db1 = Room.databaseBuilder(context, AegisDatabase::class.java, dbFile.absolutePath)
-            .addMigrations(AegisDatabase.MIGRATION_2_3)
+            .addMigrations(AegisDatabase.MIGRATION_2_3, AegisDatabase.MIGRATION_3_4)
             .allowMainThreadQueries()
             .build()
 
@@ -327,7 +332,7 @@ class SignalsAlertsAndPersistenceTest {
 
         // Reopen database to verify persistence survives restart without deleting acknowledged row
         val db2 = Room.databaseBuilder(context, AegisDatabase::class.java, dbFile.absolutePath)
-            .addMigrations(AegisDatabase.MIGRATION_2_3)
+            .addMigrations(AegisDatabase.MIGRATION_2_3, AegisDatabase.MIGRATION_3_4)
             .allowMainThreadQueries()
             .build()
         runBlocking {
@@ -451,6 +456,111 @@ class SignalsAlertsAndPersistenceTest {
             nowEpochSec = nowSec
         )
         assertEquals(listOf("a1"), filteredAlerts.map { it.id })
+    }
+
+    @Test
+    fun `Room MIGRATION_3_4 preserves v3 signals, isolates active lock generation, and archives switched instruments across restarts`() {
+        val v3DbFile = File(context.cacheDir, "test_aegis_v3_${System.nanoTime()}.db")
+        try {
+            val helperFactory = FrameworkSQLiteOpenHelperFactory()
+            val config = SupportSQLiteOpenHelper.Configuration.builder(context)
+                .name(v3DbFile.absolutePath)
+                .callback(object : SupportSQLiteOpenHelper.Callback(3) {
+                    override fun onCreate(db: SupportSQLiteDatabase) {
+                        db.execSQL("CREATE TABLE IF NOT EXISTS journal_entries (id INTEGER PRIMARY KEY AUTOINCREMENT NOT NULL, timestampMs INTEGER NOT NULL, category TEXT NOT NULL, severity TEXT NOT NULL, title TEXT NOT NULL, details TEXT NOT NULL)")
+                        db.execSQL("CREATE TABLE IF NOT EXISTS execution_history (id INTEGER PRIMARY KEY AUTOINCREMENT NOT NULL, timestampMs INTEGER NOT NULL, symbol TEXT NOT NULL, direction TEXT NOT NULL, volume REAL NOT NULL, entryPrice REAL, stopLoss REAL, takeProfit REAL, executed INTEGER NOT NULL, retcode INTEGER NOT NULL, ticket INTEGER, message TEXT NOT NULL)")
+                        db.execSQL("CREATE TABLE IF NOT EXISTS signal_history (signalId TEXT NOT NULL PRIMARY KEY, symbol TEXT NOT NULL, timeframe TEXT NOT NULL, direction TEXT NOT NULL, confidence REAL NOT NULL, entryPrice REAL NOT NULL, stopLoss REAL, takeProfit REAL, riskRewardRatio REAL, regime TEXT NOT NULL, sourceBroker TEXT NOT NULL, winningAgent TEXT NOT NULL, rationale TEXT NOT NULL, candleEpochSec INTEGER NOT NULL, createdAtMs INTEGER NOT NULL, expiresEpochSec INTEGER, executionStatus TEXT NOT NULL, strategy TEXT NOT NULL, status TEXT NOT NULL DEFAULT 'DETECTED', ema9 REAL, ema21 REAL, ema50 REAL, rsi14 REAL, atr14 REAL, spreadPoints REAL, quoteAgeSec INTEGER, validationPassed INTEGER, validationReasonsJson TEXT, rejectionReason TEXT, updatedAtMs INTEGER NOT NULL DEFAULT 0, executionTicket INTEGER, executionIntentId TEXT, executionError TEXT)")
+                        db.execSQL("CREATE TABLE IF NOT EXISTS alerts (alertId TEXT NOT NULL PRIMARY KEY, dedupKey TEXT NOT NULL, category TEXT NOT NULL, severity TEXT NOT NULL, source TEXT NOT NULL, symbol TEXT, signalId TEXT, ticket INTEGER, message TEXT NOT NULL, createdEpochSec INTEGER NOT NULL, createdUtc TEXT NOT NULL, acknowledged INTEGER NOT NULL, acknowledgedEpochSec INTEGER, acknowledgedUtc TEXT, acknowledgedBy TEXT)")
+                        db.execSQL("CREATE UNIQUE INDEX IF NOT EXISTS index_alerts_dedupKey ON alerts(dedupKey)")
+                        db.execSQL("CREATE INDEX IF NOT EXISTS index_alerts_createdEpochSec ON alerts(createdEpochSec)")
+                        db.execSQL("INSERT INTO signal_history VALUES ('v3_xau_sig', 'XAUUSD', 'M1', 'BUY', 0.85, 2652.0, 2647.0, 2660.0, 1.6, 'STRONG_BULLISH', 'Deriv.com Limited', 'A01', 'v3 trend', 1764140000, 1764140000000, 1764140180, 'VALIDATED', 'EMA_V1', 'VALIDATED', 2651.0, 2650.0, 2648.0, 62.0, 3.0, 20.0, 1, 1, '[]', NULL, 1764140000000, NULL, NULL, NULL)")
+                    }
+
+                    override fun onUpgrade(db: SupportSQLiteDatabase, oldVersion: Int, newVersion: Int) = Unit
+                })
+                .build()
+            helperFactory.create(config).writableDatabase.close()
+
+            val migrated = Room.databaseBuilder(context, AegisDatabase::class.java, v3DbFile.absolutePath)
+                .addMigrations(AegisDatabase.MIGRATION_2_3, AegisDatabase.MIGRATION_3_4)
+                .allowMainThreadQueries()
+                .build()
+
+            runBlocking {
+                val activeBefore = migrated.signalHistoryDao().observeActiveSignalsForLock("XAUUSD", 1).first()
+                assertEquals(1, activeBefore.size)
+                assertEquals(1, activeBefore[0].instrumentLockGeneration)
+                assertFalse(activeBefore[0].archived)
+
+                migrated.signalHistoryDao().invalidateAndArchiveSignalsBeforeSwitch(
+                    newSymbol = "EURUSD",
+                    newGeneration = 2,
+                    reason = "Switched to EURUSD"
+                )
+
+                val activeAfterXau = migrated.signalHistoryDao().observeActiveSignalsForLock("XAUUSD", 1).first()
+                assertTrue(activeAfterXau.isEmpty())
+
+                val activeAfterEur = migrated.signalHistoryDao().observeActiveSignalsForLock("EURUSD", 2).first()
+                assertTrue(activeAfterEur.isEmpty())
+
+                val archived = migrated.signalHistoryDao().observeArchivedSignals().first()
+                assertEquals(1, archived.size)
+                assertEquals("v3_xau_sig", archived[0].signalId)
+                assertTrue(archived[0].archived)
+                assertEquals("CANCELLED", archived[0].status)
+                assertEquals("Switched to EURUSD", archived[0].invalidatedReason)
+            }
+            migrated.close()
+        } finally {
+            v3DbFile.delete()
+        }
+    }
+
+    @Test
+    fun `AlertNotificationManager blocks trade and signal notifications for unselected instruments`() {
+        val app = context.applicationContext as Application
+        Shadows.shadowOf(app).grantPermissions(Manifest.permission.POST_NOTIFICATIONS)
+        val nm = context.getSystemService(Context.NOTIFICATION_SERVICE) as NotificationManager
+        val shadowNm = Shadows.shadowOf(nm)
+        nm.cancelAll()
+
+        val manager = AlertNotificationManager(context)
+        val blockedBtcTrade = AegisAlert(
+            id = "alt_btc_1",
+            dedupKey = "sig_btc_1",
+            category = AlertCategory.TRADE,
+            severity = AlertSeverity.INFO,
+            source = "signal_scanner",
+            symbol = "BTCUSD",
+            signalId = "sig_btc_1",
+            message = "BTCUSD BUY signal",
+            createdEpochSec = 1764140000L,
+            createdUtc = "2026-11-26T07:46:40Z"
+        )
+        val blockedEurCriticalSignal = blockedBtcTrade.copy(
+            id = "alt_eur_crit",
+            dedupKey = "sig_eur_crit",
+            category = AlertCategory.CRITICAL,
+            severity = AlertSeverity.CRITICAL,
+            symbol = "EURUSD",
+            signalId = "sig_eur_crit",
+            message = "EURUSD signal critical"
+        )
+        val allowedXauTrade = blockedBtcTrade.copy(
+            id = "alt_xau_1",
+            dedupKey = "sig_xau_1",
+            symbol = "XAUUSD",
+            signalId = "sig_xau_1",
+            message = "XAUUSD BUY signal"
+        )
+
+        manager.notifyIfEligible(blockedBtcTrade, activeInstrument = "XAUUSD")
+        manager.notifyIfEligible(blockedEurCriticalSignal, activeInstrument = "XAUUSD")
+        assertEquals(0, shadowNm.allNotifications.size)
+
+        manager.notifyIfEligible(allowedXauTrade, activeInstrument = "XAUUSD")
+        assertEquals(1, shadowNm.allNotifications.size)
     }
 
     private fun checkAuth(ex: HttpExchange): Boolean {

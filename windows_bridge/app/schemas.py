@@ -55,6 +55,16 @@ class HealthResponse(BaseModel):
     state_label: BridgeOperatingState
     last_error: Optional[str] = None
     timestamp_epoch: int
+    selected_instrument: str = "XAUUSD"
+    supported_instruments: List[str] = Field(default_factory=lambda: ["XAUUSD", "BTCUSD", "EURUSD", "GBPUSD"])
+    hard_lock_enforced: bool = True
+    instrument_lock_generation: int = 1
+    selected_broker_symbol: Optional[str] = None
+    selected_instrument_available: bool = False
+    open_positions_for_instrument: int = 0
+    pending_execution_intents: int = 0
+    switch_eligible: bool = False
+    switch_blocked_reason: Optional[str] = None
 
 
 class DiagnosticsResponse(BaseModel):
@@ -76,6 +86,16 @@ class DiagnosticsResponse(BaseModel):
     demo_verified: bool = False
     scanning_enabled: bool = False
     execution_enabled: bool = False
+    selected_instrument: str = "XAUUSD"
+    supported_instruments: List[str] = Field(default_factory=lambda: ["XAUUSD", "BTCUSD", "EURUSD", "GBPUSD"])
+    hard_lock_enforced: bool = True
+    instrument_lock_generation: int = 1
+    selected_broker_symbol: Optional[str] = None
+    selected_instrument_available: bool = False
+    open_positions_for_instrument: int = 0
+    pending_execution_intents: int = 0
+    switch_eligible: bool = False
+    switch_blocked_reason: Optional[str] = None
     resolved_symbols: Dict[str, str] = Field(default_factory=dict)
     uptime_sec: float
     last_error: Optional[str] = None
@@ -110,6 +130,12 @@ class AccountResponse(BaseModel):
     peak_drawdown_pct: Optional[float] = None
     max_daily_drawdown_pct: Optional[float] = None
     max_peak_drawdown_pct: Optional[float] = None
+    selected_instrument: str = "XAUUSD"
+    supported_instruments: List[str] = Field(default_factory=lambda: ["XAUUSD", "BTCUSD", "EURUSD", "GBPUSD"])
+    hard_lock_enforced: bool = True
+    instrument_lock_generation: int = 1
+    selected_broker_symbol: Optional[str] = None
+    selected_instrument_available: bool = False
 
 
 class SymbolSpecResponse(BaseModel):
@@ -128,6 +154,7 @@ class SymbolSpecResponse(BaseModel):
     stops_level: int
     trade_mode: str
     session_open: bool
+    is_selected: bool = False
 
 
 class CandleItem(BaseModel):
@@ -232,6 +259,10 @@ class SignalItem(BaseModel):
     execution_ticket: Optional[int] = None
     execution_intent_id: Optional[str] = None
     execution_error: Optional[str] = None
+    instrument_lock_generation: int = 1
+    lock_version: int = 1
+    archived: bool = False
+    invalidated_reason: Optional[str] = None
 
 
 class SignalDetailResponse(SignalItem):
@@ -410,3 +441,70 @@ class ControlResponse(BaseModel):
     state_label: BridgeOperatingState
     message: str
     timestamp_epoch: int
+    selected_instrument: str = "XAUUSD"
+    hard_lock_enforced: bool = True
+    instrument_lock_generation: int = 1
+
+
+class InstrumentSelectRequest(BaseModel):
+    instrument: str = Field(..., min_length=1, max_length=64)
+
+
+class InstrumentSwitchEligibility(BaseModel):
+    eligible: bool
+    selected_instrument: str
+    lock_generation: int
+    mt5_connected: bool
+    selected_instrument_available: bool
+    selected_broker_symbol: Optional[str] = None
+    open_positions_for_instrument: int = 0
+    pending_execution_intents: int = 0
+    unresolved_orders_count: int = 0
+    blocked_reasons: List[str] = Field(default_factory=list)
+
+
+class InstrumentLockStatusResponse(BaseModel):
+    selected_instrument: str
+    supported_instruments: List[str] = Field(default_factory=lambda: ["XAUUSD", "BTCUSD", "EURUSD", "GBPUSD"])
+    hard_lock_enforced: bool = True
+    instrument_lock_generation: int = 1
+    selected_broker_symbol: Optional[str] = None
+    selected_instrument_available: bool = False
+    scanning_enabled: bool = False
+    execution_enabled: bool = False
+    open_positions_for_instrument: int = 0
+    pending_execution_intents: int = 0
+    ambiguous_orders_count: int = 0
+    switch_eligible: bool = False
+    switch_blocked_reason: Optional[str] = None
+    message: Optional[str] = None
+    timestamp_epoch: int
+
+
+class SignalIngestRequest(BaseModel):
+    signal_id: Optional[str] = None
+    symbol: str = Field(..., min_length=1, max_length=64)
+    timeframe: str = Field(default="M1", min_length=1, max_length=16)
+    direction: str = Field(..., pattern="^(BUY|SELL|buy|sell)$")
+    entry_price: float = Field(..., gt=0.0)
+    stop_loss: float = Field(..., gt=0.0)
+    take_profit: float = Field(..., gt=0.0)
+    risk_reward_ratio: Optional[float] = None
+    strategy: str = Field(default="EXTERNAL_SIGNAL", min_length=1, max_length=64)
+    confidence: float = Field(default=0.75, ge=0.0, le=1.0)
+    regime: str = Field(default="TRENDING", min_length=1, max_length=32)
+    rationale: str = Field(default="Ingested signal")
+    candle_epoch: Optional[int] = None
+    expires_epoch: Optional[int] = None
+    instrument_lock_generation: Optional[int] = None
+
+    @field_validator("direction")
+    @classmethod
+    def normalize_ingest_dir(cls, v: str) -> str:
+        return v.upper().strip()
+
+    @field_validator("symbol")
+    @classmethod
+    def normalize_ingest_sym(cls, v: str) -> str:
+        return v.upper().strip()
+

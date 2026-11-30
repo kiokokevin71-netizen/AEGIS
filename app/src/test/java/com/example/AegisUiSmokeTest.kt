@@ -11,6 +11,7 @@ import androidx.compose.ui.test.performScrollToIndex
 import androidx.compose.ui.test.performScrollToNode
 import com.example.domain.model.AccountTelemetry
 import com.example.domain.model.AegisAlert
+import com.example.domain.model.AiInsightState
 import com.example.domain.model.AlertCategory
 import com.example.domain.model.AlertSeverity
 import com.example.domain.model.BridgeConnectionSnapshot
@@ -35,6 +36,7 @@ import com.example.ui.components.buildLastTenExecutedTrades
 import com.example.ui.screens.AlertsScreen
 import com.example.ui.screens.AuthScreen
 import com.example.ui.screens.DashboardScreen
+import com.example.ui.screens.MarketsScreen
 import com.example.ui.screens.RiskScreen
 import com.example.ui.screens.SettingsScreen
 import com.example.ui.screens.SignalDetailScreen
@@ -135,7 +137,8 @@ class AegisUiSmokeTest {
                 balance = 10_000.0,
                 equity = 10_045.0,
                 freeMargin = 9_950.0,
-                dailyPnl = 45.0
+                floatingPnl = 45.0,
+                dailyPnl = 999.0
             ),
             closedTrades = closed
         )
@@ -154,6 +157,9 @@ class AegisUiSmokeTest {
 
         composeTestRule.onNodeWithTag("trading_dashboard_title").assertIsDisplayed()
         composeTestRule.onNodeWithText("Real-Time Account Balance").assertIsDisplayed()
+        composeTestRule.onNodeWithTag("realtime_floating_pnl_tile").assertIsDisplayed()
+        composeTestRule.onNodeWithText("FLOATING P/L").assertIsDisplayed()
+        composeTestRule.onNodeWithText("+$45.00").assertIsDisplayed()
 
         composeTestRule.onNodeWithTag("trading_dashboard_screen")
             .performScrollToNode(hasTestTag("historical_pnl_card"))
@@ -815,5 +821,223 @@ class AegisUiSmokeTest {
         composeTestRule.onNodeWithTag("bridge_manual_reconnect_button").assertIsDisplayed()
         composeTestRule.onNodeWithTag("bridge_manual_reconnect_button").performClick()
         assertEquals(1, reconnectClicked)
+    }
+
+    @Test
+    fun `dashboard hero displays real live account floating pnl instead of stale daily pnl`() {
+        val state = AegisUiState(
+            account = AccountTelemetry(
+                connectionStatus = ConnectionStatus.CONNECTED,
+                loginId = "40192831",
+                isVirtual = true,
+                currency = "USD",
+                balance = 10_000.0,
+                equity = 10_125.50,
+                floatingPnl = 125.50,
+                dailyPnl = -842.0,
+                dailyPnlPct = -8.42
+            )
+        )
+
+        composeTestRule.setContent {
+            AegisTheme {
+                DashboardScreen(
+                    state = state,
+                    onOpenConnectSheet = {},
+                    onRefresh = {},
+                    onSelectDay = {},
+                    onTriggerAiBrief = {},
+                    onNavigateToMarkets = {},
+                    onNavigateToRisk = {}
+                )
+            }
+        }
+
+        composeTestRule.waitForIdle()
+        composeTestRule.onNodeWithTag("hero_floating_pnl_badge").assertIsDisplayed()
+        composeTestRule.onNodeWithText("Floating +$125.50 (1.26%)").assertIsDisplayed()
+    }
+
+    @Test
+    fun `markets screen displays Gemini backoff retry status card, badge, and immediate retry action`() {
+        var manualRetryClicks = 0
+        val state = AegisUiState(
+            account = AccountTelemetry(connectionStatus = ConnectionStatus.CONNECTED, isVirtual = true),
+            aiInsightState = AiInsightState.Retrying(
+                attempt = 2,
+                maxAttempts = 4,
+                nextDelaySec = 4,
+                remainingSec = 3,
+                reason = "Request timed out"
+            )
+        )
+
+        composeTestRule.setContent {
+            AegisTheme {
+                MarketsScreen(
+                    state = state,
+                    onSelectTimeframe = {},
+                    onTriggerGeminiBriefing = { manualRetryClicks++ }
+                )
+            }
+        }
+
+        composeTestRule.waitForIdle()
+        composeTestRule.onNodeWithTag("gemini_status_badge").assertIsDisplayed()
+        composeTestRule.onNodeWithText("RETRY 2/4").assertIsDisplayed()
+        composeTestRule.onNodeWithTag("gemini_retry_status_card").assertIsDisplayed()
+        composeTestRule.onNodeWithText("Intermittent network issue — retrying (2/4)").assertIsDisplayed()
+        composeTestRule.onNodeWithText("Retry Now (Skip 3s Wait)").performClick()
+        assertEquals(1, manualRetryClicks)
+    }
+
+    @Test
+    fun `dashboard prominently displays exact single-instrument hard-lock terminal status`() {
+        val state = AegisUiState(
+            account = AccountTelemetry(
+                connectionStatus = ConnectionStatus.CONNECTED,
+                brokerVerified = true,
+                isVirtual = true,
+                scanningEnabled = true,
+                executionEnabled = true,
+                selectedInstrument = "XAUUSD",
+                hardLockEnforced = true,
+                instrumentLockGeneration = 3
+            )
+        )
+        composeTestRule.setContent {
+            AegisTheme {
+                DashboardScreen(
+                    state = state,
+                    onOpenConnectSheet = {},
+                    onRefresh = {},
+                    onSelectDay = {},
+                    onTriggerAiBrief = {},
+                    onNavigateToMarkets = {},
+                    onNavigateToRisk = {}
+                )
+            }
+        }
+        composeTestRule.onNodeWithTag("dashboard_hard_lock_card").assertIsDisplayed()
+        composeTestRule.onNodeWithText("ACTIVE INSTRUMENT: XAUUSD").assertIsDisplayed()
+        composeTestRule.onNodeWithText("HARD LOCK: ENFORCED").assertIsDisplayed()
+        composeTestRule.onNodeWithText("SCANNING: ACTIVE").assertIsDisplayed()
+        composeTestRule.onNodeWithText("AUTO EXECUTION: ACTIVE").assertIsDisplayed()
+        composeTestRule.onNodeWithText("ACCOUNT: VERIFIED DEMO").assertIsDisplayed()
+    }
+
+    @Test
+    fun `settings displays single-select supported instrument chips, 9-item lock card, and blocks arbitrary free text`() {
+        var selectedCallbackInstrument: String? = null
+        val state = AegisUiState(
+            account = AccountTelemetry(
+                connectionStatus = ConnectionStatus.CONNECTED,
+                isVirtual = true,
+                brokerVerified = true,
+                scanningEnabled = true,
+                executionEnabled = false,
+                selectedInstrument = "XAUUSD",
+                hardLockEnforced = true,
+                instrumentLockGeneration = 2,
+                selectedBrokerSymbol = "XAUUSD",
+                selectedInstrumentAvailable = true,
+                openPositionsForInstrument = 1,
+                pendingExecutionIntents = 0,
+                switchEligible = false,
+                switchBlockedReason = "1 open position on XAUUSD"
+            )
+        )
+        composeTestRule.setContent {
+            AegisTheme {
+                SettingsScreen(
+                    state = state,
+                    onTestBridgeConnection = { _, _ -> },
+                    onSaveAndConnectBridge = { _, _, _, _, _, _, _ -> },
+                    onDisconnect = {},
+                    onOpenDerivSheet = {},
+                    onStartScanning = {},
+                    onStopScanning = {},
+                    onAuthorizeDemoExecution = {},
+                    onDisableExecution = {},
+                    onUpdateAutomation = { _, _, _ -> },
+                    onScanChartNow = { null },
+                    onFormatSignalShareText = { "" },
+                    onSelectTradingInstrument = { selectedCallbackInstrument = it }
+                )
+            }
+        }
+        composeTestRule.onNodeWithTag("mt5_symbol_input").assertDoesNotExist()
+        composeTestRule.onNodeWithTag("settings_screen")
+            .performScrollToNode(hasTestTag("settings_instrument_lock_card"))
+        composeTestRule.onNodeWithTag("instrument_chip_XAUUSD").assertIsDisplayed()
+        composeTestRule.onNodeWithTag("instrument_chip_BTCUSD").assertIsDisplayed()
+        composeTestRule.onNodeWithTag("instrument_chip_EURUSD").assertIsDisplayed()
+        composeTestRule.onNodeWithTag("instrument_chip_GBPUSD").assertIsDisplayed()
+        composeTestRule.onNodeWithTag("settings_instrument_lock_card").assertIsDisplayed()
+        composeTestRule.onNodeWithText("BLOCKED: 1 open position on XAUUSD").assertIsDisplayed()
+
+        composeTestRule.onNodeWithTag("instrument_chip_BTCUSD").performClick()
+        assertEquals("BTCUSD", selectedCallbackInstrument)
+    }
+
+    @Test
+    fun `signals screen excludes cross-instrument historical signals from active feed and separates them in archive`() {
+        val activeXau = ScannedSignal(
+            id = "sig_active_xau",
+            symbol = "XAUUSD",
+            timeframe = "M1",
+            direction = SignalDirection.BUY,
+            confidence = 0.85,
+            entryPrice = 2652.0,
+            stopLoss = 2647.0,
+            takeProfit = 2661.0,
+            regime = MarketRegime.STRONG_BULLISH,
+            sourceBroker = "Deriv.com Limited",
+            winningAgent = "A01",
+            rationale = "Active XAU",
+            candleEpochSec = 1764140040L,
+            createdAtMs = 1764140040000L,
+            executionStatus = "VALIDATED",
+            status = SignalStatus.VALIDATED,
+            instrumentLockGeneration = 2,
+            archived = false
+        )
+        val archivedBtc = activeXau.copy(
+            id = "sig_arch_btc",
+            symbol = "BTCUSD",
+            instrumentLockGeneration = 1,
+            archived = true,
+            status = SignalStatus.CANCELLED,
+            invalidatedReason = "Instrument switched to XAUUSD"
+        )
+        val state = AegisUiState(
+            account = AccountTelemetry(
+                connectionStatus = ConnectionStatus.CONNECTED,
+                selectedInstrument = "XAUUSD",
+                instrumentLockGeneration = 2
+            ),
+            scannedSignals = listOf(activeXau),
+            filteredSignals = listOf(activeXau, archivedBtc),
+            archivedSignals = listOf(archivedBtc)
+        )
+        composeTestRule.setContent {
+            AegisTheme {
+                SignalsScreen(
+                    state = state,
+                    onRefresh = {},
+                    onScanNow = {},
+                    onReconnect = {},
+                    onSelectSignal = {},
+                    onUpdateFilter = {},
+                    onFormatSignalShareText = { "SIG" }
+                )
+            }
+        }
+        composeTestRule.onNodeWithTag("signals_hard_lock_badge").assertIsDisplayed()
+        composeTestRule.onNodeWithTag("signals_screen").performScrollToNode(hasTestTag("signal_card_sig_active_xau"))
+        composeTestRule.onNodeWithTag("signal_card_sig_active_xau").assertIsDisplayed()
+        composeTestRule.onNodeWithTag("signal_card_sig_arch_btc").assertDoesNotExist()
+        composeTestRule.onNodeWithTag("signals_screen").performScrollToNode(hasTestTag("archived_signals_section"))
+        composeTestRule.onNodeWithTag("archived_signals_section").assertIsDisplayed()
     }
 }

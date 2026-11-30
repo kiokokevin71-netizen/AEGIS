@@ -38,6 +38,12 @@ class AegisBridgeClientTest {
     @Volatile private var accountDailyStart = 10000.0
     @Volatile private var accountPeakEquity = 10200.0
     @Volatile private var accountSyncedEpoch = 1764140000L
+    @Volatile private var selectedInstrumentState = "XAUUSD"
+    @Volatile private var lockGenerationState = 1
+    @Volatile private var openPositionsForInstrumentState = 0
+    @Volatile private var pendingIntentsState = 0
+    @Volatile private var signalsJsonOverride: String? = null
+    @Volatile private var archivedSignalsJsonOverride: String = """{"items":[],"total":0,"limit":50,"offset":0,"has_more":false}"""
 
     @Before
     fun setUp() {
@@ -97,6 +103,15 @@ class AegisBridgeClientTest {
                   "demo_verified": true,
                   "scanning_enabled": $scanningEnabledState,
                   "execution_enabled": $executionEnabledState,
+                  "selected_instrument": "$selectedInstrumentState",
+                  "hard_lock_enforced": true,
+                  "instrument_lock_generation": $lockGenerationState,
+                  "selected_broker_symbol": "$selectedInstrumentState",
+                  "selected_instrument_available": true,
+                  "open_positions_for_instrument": $openPositionsForInstrumentState,
+                  "pending_execution_intents": $pendingIntentsState,
+                  "switch_eligible": ${openPositionsForInstrumentState == 0 && pendingIntentsState == 0},
+                  "switch_blocked_reason": ${if (openPositionsForInstrumentState > 0) "\"Open position exists\"" else if (pendingIntentsState > 0) "\"Pending execution intent\"" else "null"},
                   "resolved_symbols": {"XAUUSD":"XAUUSD","EURUSD":"EURUSD"},
                   "uptime_sec": 42.5,
                   "last_error": null
@@ -146,7 +161,16 @@ class AegisBridgeClientTest {
                   "daily_drawdown_pct": $dailyDd,
                   "peak_drawdown_pct": $peakDd,
                   "max_daily_drawdown_pct": 2.0,
-                  "max_peak_drawdown_pct": 5.0
+                  "max_peak_drawdown_pct": 5.0,
+                  "selected_instrument": "$selectedInstrumentState",
+                  "hard_lock_enforced": true,
+                  "instrument_lock_generation": $lockGenerationState,
+                  "selected_broker_symbol": "$selectedInstrumentState",
+                  "selected_instrument_available": true,
+                  "open_positions_for_instrument": $openPositionsForInstrumentState,
+                  "pending_execution_intents": $pendingIntentsState,
+                  "switch_eligible": ${openPositionsForInstrumentState == 0 && pendingIntentsState == 0},
+                  "switch_blocked_reason": ${if (openPositionsForInstrumentState > 0) "\"Open position exists\"" else if (pendingIntentsState > 0) "\"Pending execution intent\"" else "null"}
                 }
             """.trimIndent()
             sendJson(ex, 200, json)
@@ -218,11 +242,67 @@ class AegisBridgeClientTest {
             )
         }
 
+        server.createContext("/quotes/EURUSD") { ex ->
+            if (!isAuthorized(ex.requestHeaders.getFirst("Authorization"))) {
+                sendJson(ex, 401, """{"detail":"Unauthorized"}""")
+                return@createContext
+            }
+            sendJson(
+                ex,
+                200,
+                """{"requested_symbol":"EURUSD","broker_symbol":"EURUSD","bid":1.0842,"ask":1.0844,"spread_points":20.0,"digits":4,"tick_epoch":1764140000,"quote_age_sec":1,"candles_m1":[{"time":1764139940,"open":1.084,"high":1.0845,"low":1.0839,"close":1.0842,"tick_volume":80}],"candles_m5":[],"candles_m15":[]}"""
+            )
+        }
+
+        server.createContext("/instrument/select") { ex ->
+            if (!isAuthorized(ex.requestHeaders.getFirst("Authorization"))) {
+                sendJson(ex, 401, """{"detail":"Unauthorized"}""")
+                return@createContext
+            }
+            val body = ex.requestBody.readBytes().toString(StandardCharsets.UTF_8)
+            val target = Regex("\"instrument\"\\s*:\\s*\"([^\"]+)\"").find(body)?.groupValues?.getOrNull(1) ?: ""
+            if (openPositionsForInstrumentState > 0) {
+                sendJson(ex, 409, """{"detail":"Cannot switch instrument while $openPositionsForInstrumentState open position(s) remain on $selectedInstrumentState."}""")
+                return@createContext
+            }
+            if (pendingIntentsState > 0) {
+                sendJson(ex, 409, """{"detail":"Cannot switch instrument while $pendingIntentsState pending execution intent(s) remain unresolved."}""")
+                return@createContext
+            }
+            selectedInstrumentState = target
+            lockGenerationState += 1
+            sendJson(
+                ex,
+                200,
+                """{"selected_instrument":"$selectedInstrumentState","hard_lock_enforced":true,"instrument_lock_generation":$lockGenerationState,"selected_broker_symbol":"$selectedInstrumentState","selected_instrument_available":true,"open_positions_for_instrument":0,"pending_execution_intents":0,"switch_eligible":true,"switch_blocked_reason":null,"scanning_enabled":$scanningEnabledState,"execution_enabled":$executionEnabledState}"""
+            )
+        }
+
+        server.createContext("/instrument") { ex ->
+            if (!isAuthorized(ex.requestHeaders.getFirst("Authorization"))) {
+                sendJson(ex, 401, """{"detail":"Unauthorized"}""")
+                return@createContext
+            }
+            sendJson(
+                ex,
+                200,
+                """{"selected_instrument":"$selectedInstrumentState","hard_lock_enforced":true,"instrument_lock_generation":$lockGenerationState,"selected_broker_symbol":"$selectedInstrumentState","selected_instrument_available":true,"open_positions_for_instrument":$openPositionsForInstrumentState,"pending_execution_intents":$pendingIntentsState,"switch_eligible":${openPositionsForInstrumentState == 0 && pendingIntentsState == 0},"switch_blocked_reason":${if (openPositionsForInstrumentState > 0) "\"Open position exists\"" else "null"}}"""
+            )
+        }
+
+        server.createContext("/signals/archive") { ex ->
+            if (!isAuthorized(ex.requestHeaders.getFirst("Authorization"))) {
+                sendJson(ex, 401, """{"detail":"Unauthorized"}""")
+                return@createContext
+            }
+            sendJson(ex, 200, archivedSignalsJsonOverride)
+        }
+
         server.createContext("/signals") { ex ->
             sendJson(
                 ex,
                 200,
-                """[{"signal_id":"sig_xau_1","symbol":"XAUUSD","timeframe":"M1","direction":"BUY","entry_price":2701.35,"stop_loss":2694.0,"take_profit":2714.0,"risk_reward_ratio":1.72,"strategy":"EMA_MOMENTUM_ATR_V1","confidence":0.84,"regime":"STRONG_BULLISH","rationale":"EMA aligned BUY","candle_epoch":1764139940,"created_epoch":1764140000,"expires_epoch":1764140180,"execution_status":"SCAN_ONLY"}]"""
+                signalsJsonOverride ?: """[{"signal_id":"sig_xau_1","symbol":"XAUUSD","timeframe":"M1","direction":"BUY","entry_price":2701.35,"stop_loss":2694.0,"take_profit":2714.0,"risk_reward_ratio":1.72,"strategy":"EMA_MOMENTUM_ATR_V1","confidence":0.84,"regime":"STRONG_BULLISH","rationale":"EMA aligned BUY","candle_epoch":1764139940,"created_epoch":1764140000,"expires_epoch":1764140180,"execution_status":"SCAN_ONLY","instrument_lock_generation":$lockGenerationState,"archived":false}]"""
             )
         }
 
@@ -458,5 +538,49 @@ class AegisBridgeClientTest {
 
         client.disconnect("Operator disconnected")
         assertTrue(client.drawdownHistory.value.isEmpty())
+    }
+
+    @Test
+    fun `single-instrument hard lock blocks unselected orders and signals, blocks switch with open positions, and isolates feeds after switching`() = runBlocking {
+        val client = AegisBridgeClient()
+        assertTrue(client.configure(baseUrl, validToken, "Deriv.com Limited", "", "XAUUSD").isSuccess)
+        client.startControl(startScanning = true, authorizeDemoExecution = true, confirmationPhrase = AegisBridgeClient.DEMO_AUTH_PHRASE)
+
+        // Inject mixed XAUUSD + unselected BTCUSD + stale-generation signals
+        signalsJsonOverride = """
+            [
+              {"signal_id":"sig_xau_active","symbol":"XAUUSD","timeframe":"M1","direction":"BUY","entry_price":2701.35,"stop_loss":2694.0,"take_profit":2714.0,"risk_reward_ratio":1.72,"strategy":"EMA_V1","confidence":0.84,"regime":"STRONG_BULLISH","rationale":"Valid","candle_epoch":1764139940,"created_epoch":1764140000,"expires_epoch":1764140180,"execution_status":"VALIDATED","instrument_lock_generation":1,"archived":false},
+              {"signal_id":"sig_btc_blocked","symbol":"BTCUSD","timeframe":"M1","direction":"BUY","entry_price":90000.0,"stop_loss":89500.0,"take_profit":91000.0,"risk_reward_ratio":2.0,"strategy":"EMA_V1","confidence":0.84,"regime":"STRONG_BULLISH","rationale":"Unselected","candle_epoch":1764139940,"created_epoch":1764140000,"expires_epoch":1764140180,"execution_status":"VALIDATED","instrument_lock_generation":1,"archived":false},
+              {"signal_id":"sig_xau_stale_gen","symbol":"XAUUSD","timeframe":"M1","direction":"SELL","entry_price":2700.0,"stop_loss":2705.0,"take_profit":2690.0,"risk_reward_ratio":2.0,"strategy":"EMA_V1","confidence":0.80,"regime":"STRONG_BEARISH","rationale":"Stale gen","candle_epoch":1764139940,"created_epoch":1764140000,"expires_epoch":1764140180,"execution_status":"VALIDATED","instrument_lock_generation":99,"archived":false}
+            ]
+        """.trimIndent()
+        assertTrue(client.syncAllOnce().isSuccess)
+        assertEquals(listOf("sig_xau_active"), client.bridgeSignals.value.map { it.id })
+
+        // Unselected instrument orders must fail client-side BEFORE hitting /orders/execute
+        val badValidation = client.validateOrder("BTCUSD", SignalDirection.BUY, 0.01, 89500.0, 91000.0)
+        assertTrue(badValidation.isFailure)
+        assertTrue(badValidation.exceptionOrNull()?.message?.contains("Hard Lock", ignoreCase = true) == true)
+
+        val badExec = client.executeDemoOrder("EURUSD", SignalDirection.BUY, 0.01, 1.0800, 1.0900)
+        assertTrue(badExec.isFailure)
+        assertTrue(badExec.exceptionOrNull()?.message?.contains("Hard Lock", ignoreCase = true) == true)
+
+        // Switching must be rejected while an open position remains on XAUUSD
+        openPositionsForInstrumentState = 1
+        val blockedSwitch = client.selectInstrument("EURUSD")
+        assertTrue(blockedSwitch.isFailure)
+        assertTrue(blockedSwitch.exceptionOrNull()?.message?.contains("open position", ignoreCase = true) == true)
+        assertEquals("XAUUSD", client.currentActiveSymbol())
+
+        // Once position closes, switching succeeds and bumps lock generation to 2
+        openPositionsForInstrumentState = 0
+        signalsJsonOverride = """[{"signal_id":"sig_eur_active","symbol":"EURUSD","timeframe":"M1","direction":"BUY","entry_price":1.0844,"stop_loss":1.0820,"take_profit":1.0890,"risk_reward_ratio":1.9,"strategy":"EMA_V1","confidence":0.85,"regime":"STRONG_BULLISH","rationale":"EUR active","candle_epoch":1764139940,"created_epoch":1764140000,"expires_epoch":1764140180,"execution_status":"VALIDATED","instrument_lock_generation":2,"archived":false}]"""
+        val switched = client.selectInstrument("EURUSD").getOrThrow()
+        assertEquals("EURUSD", switched.selectedInstrument)
+        assertEquals(2, switched.instrumentLockGeneration)
+        assertEquals("EURUSD", client.currentActiveSymbol())
+        assertEquals(2, client.currentLockGeneration())
+        assertEquals(listOf("sig_eur_active"), client.bridgeSignals.value.map { it.id })
     }
 }

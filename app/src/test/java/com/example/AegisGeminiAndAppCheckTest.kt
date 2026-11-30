@@ -154,7 +154,8 @@ class AegisGeminiAndAppCheckTest {
         val timeoutRepo = GeminiAnalystRepository(
             textClient = GeminiTextStreamClient { _ ->
                 flow { throw SocketTimeoutException("read timed out") }
-            }
+            },
+            delayFn = {}
         )
         val timeoutErr = (collectInsight(timeoutRepo).last() as AiInsightState.Error).message
         assertTrue(timeoutErr.contains("timed out", ignoreCase = true))
@@ -162,7 +163,8 @@ class AegisGeminiAndAppCheckTest {
         val offlineRepo = GeminiAnalystRepository(
             textClient = GeminiTextStreamClient { _ ->
                 flow { throw UnknownHostException("firebasevertexai.googleapis.com") }
-            }
+            },
+            delayFn = {}
         )
         val offlineErr = (collectInsight(offlineRepo).last() as AiInsightState.Error).message
         assertTrue(offlineErr.contains("Network connectivity failure", ignoreCase = true))
@@ -201,26 +203,40 @@ class AegisGeminiAndAppCheckTest {
     }
 
     @Test
-    fun `configureAppCheck persists debug secret synchronously and detects recaptcha site key`() {
+    fun `configureAppCheck uses Recaptcha without Intent secret and Debug provider with Intent secret`() {
+        val persistenceKey = FirebaseApp.getInstance().persistenceKey
+        context.getSharedPreferences("aegis_appcheck_meta", Context.MODE_PRIVATE)
+            .edit().clear().commit()
+        context.getSharedPreferences("com.google.firebase.appcheck.debug.store.$persistenceKey", Context.MODE_PRIVATE)
+            .edit().putString("com.google.firebase.appcheck.debug.DEBUG_SECRET", "stale-unregistered-uuid").commit()
+
+        // Without explicit FIREBASE_APPCHECK_DEBUG_TOKEN extra, real-device debug APKs must use reCAPTCHA
+        configureAppCheck(context, null)
+        val diagNoExtra = inspectAppCheckConfig(context)
+        assertTrue(diagNoExtra.firebaseInitialized)
+        assertTrue(diagNoExtra.hasRecaptchaSiteKey)
+        assertEquals("RecaptchaAppCheckProviderFactory", diagNoExtra.providerName)
+        assertFalse(diagNoExtra.hasDebugSecretStored)
+
+        // When AI Studio harness supplies FIREBASE_APPCHECK_DEBUG_TOKEN in Intent, switch to Debug provider
         val secret = "test-debug-secret-1111-2222-3333"
         val intent = Intent().putExtra("FIREBASE_APPCHECK_DEBUG_TOKEN", secret)
         configureAppCheck(context, intent)
 
-        val persistenceKey = FirebaseApp.getInstance().persistenceKey
         val prefs = context.getSharedPreferences(
             "com.google.firebase.appcheck.debug.store.$persistenceKey",
             Context.MODE_PRIVATE
         )
         assertEquals(secret, prefs.getString("com.google.firebase.appcheck.debug.DEBUG_SECRET", null))
 
-        val diag = inspectAppCheckConfig(context)
-        assertTrue(diag.firebaseInitialized)
-        assertTrue(diag.hasRecaptchaSiteKey)
+        val diagWithExtra = inspectAppCheckConfig(context)
+        assertTrue(diagWithExtra.firebaseInitialized)
+        assertTrue(diagWithExtra.hasRecaptchaSiteKey)
         if (BuildConfig.DEBUG) {
-            assertTrue(diag.hasDebugSecretStored)
-            assertEquals("DebugAppCheckProviderFactory", diag.providerName)
+            assertTrue(diagWithExtra.hasDebugSecretStored)
+            assertEquals("DebugAppCheckProviderFactory", diagWithExtra.providerName)
         } else {
-            assertFalse(diag.isDebugBuild)
+            assertFalse(diagWithExtra.isDebugBuild)
         }
     }
 
@@ -277,5 +293,97 @@ class AegisGeminiAndAppCheckTest {
         assertTrue(states.first() is AiInsightState.Loading)
         val err = states.last() as AiInsightState.Error
         assertTrue(err.message.contains("SDK init failed cleanly"))
+    }
+
+    @Test
+    fun `intermittent network errors retry with exponential backoff countdown and recover cleanly`() = runBlocking {
+        var callCount = 0
+        val sleepStepsMs = mutableListOf<Long>()
+        val repo = GeminiAnalystRepository(
+            textClient = GeminiTextStreamClient { _ ->
+                flow {
+                    callCount++
+                    when (callCount) {
+                        1 -> throw UnknownHostException("temporary dns drop")
+                        2 -> throw SocketTimeoutException("gateway timeout")
+                        else -> emit("Recovered market briefing.")
+                    }
+                }
+            },
+            maxRetryAttempts = 4,
+            backoffScheduleMs = listOf(2_000L, 4_000L, 8_000L),
+            delayFn = { step -> sleepStepsMs.add(step) }
+        )
+
+        val states = collectInsight(repo)
+        assertEquals(3, callCount)
+        // 2s (two 1s steps) before attempt 2, 4s (four 1s steps) before attempt 3 = 6_000ms total
+        assertEquals(6, sleepStepsMs.size)
+        assertEquals(6_000L, sleepStepsMs.sum())
+
+        val retryingStates = states.filterIsInstance<AiInsightState.Retrying>()
+        assertEquals(listOf(2, 1, 4, 3, 2, 1), retryingStates.map { it.remainingSec })
+        assertEquals(2, retryingStates.first().attempt)
+        assertEquals(3, retryingStates.last().attempt)
+        assertTrue(retryingStates.first().reason.contains("DNS", ignoreCase = true))
+        assertTrue(retryingStates.last().reason.contains("timed out", ignoreCase = true))
+
+        val success = states.last() as AiInsightState.Success
+        assertEquals("Recovered market briefing.", success.text)
+        assertEquals(3, success.attemptsMade)
+    }
+
+    @Test
+    fun `retryable errors exhaust exponential backoff and non-retryable 403 or 429 fail fast`() = runBlocking {
+        var transientCalls = 0
+        val recordedSteps = mutableListOf<Long>()
+        val transientRepo = GeminiAnalystRepository(
+            textClient = GeminiTextStreamClient { _ ->
+                flow {
+                    transientCalls++
+                    throw java.net.ConnectException("Connection reset by peer")
+                }
+            },
+            maxRetryAttempts = 4,
+            backoffScheduleMs = listOf(2_000L, 4_000L, 8_000L),
+            delayFn = { ms -> recordedSteps.add(ms) }
+        )
+        val transientLast = collectInsight(transientRepo).last() as AiInsightState.Error
+        assertEquals(4, transientCalls)
+        assertEquals(4, transientLast.attemptsMade)
+        assertTrue(transientLast.isRetryableError)
+        // Exponential backoff total: 2s + 4s + 8s = 14s
+        assertEquals(14_000L, recordedSteps.sum())
+        assertTrue(transientLast.message.contains("Failed after 4 attempts"))
+
+        var forbiddenCalls = 0
+        val forbiddenRepo = GeminiAnalystRepository(
+            textClient = GeminiTextStreamClient { _ ->
+                flow {
+                    forbiddenCalls++
+                    throw IllegalStateException("HTTP 403 PERMISSION_DENIED: App Check failed")
+                }
+            },
+            appCheckProbe = { null },
+            delayFn = {}
+        )
+        val forbiddenLast = collectInsight(forbiddenRepo).last() as AiInsightState.Error
+        assertEquals(1, forbiddenCalls)
+        assertEquals(1, forbiddenLast.attemptsMade)
+        assertFalse(forbiddenLast.isRetryableError)
+
+        var quotaCalls = 0
+        val quotaRepo = GeminiAnalystRepository(
+            textClient = GeminiTextStreamClient { _ ->
+                flow {
+                    quotaCalls++
+                    throw IllegalStateException("429 RESOURCE_EXHAUSTED: Too many requests")
+                }
+            },
+            delayFn = {}
+        )
+        val quotaLast = collectInsight(quotaRepo).last() as AiInsightState.Error
+        assertEquals(1, quotaCalls)
+        assertFalse(quotaLast.isRetryableError)
     }
 }

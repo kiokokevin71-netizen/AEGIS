@@ -3,10 +3,26 @@ from __future__ import annotations
 import time
 from typing import Any, Dict, List, Optional, Tuple
 
-from .config import BridgeSettings
+from .config import SUPPORTED_INSTRUMENTS, BridgeSettings, validate_single_instrument
 from .database import epoch_to_utc, normalize_signal_status
 from .mt5_adapter import AccountSnapshot, CandleSnapshot, PositionSnapshot, QuoteSnapshot, SymbolSpecSnapshot
 from .schemas import OrderValidationRequest, OrderValidationResponse, SignalItem
+
+
+def is_symbol_locked_match(
+    candidate_symbol: Optional[str],
+    locked_instrument: str,
+    locked_broker_symbol: Optional[str] = None,
+) -> bool:
+    cand = (candidate_symbol or "").strip().upper()
+    if not cand:
+        return False
+    locked = locked_instrument.strip().upper()
+    if cand == locked:
+        return True
+    if locked_broker_symbol and cand == locked_broker_symbol.strip().upper():
+        return True
+    return False
 
 
 def _normalize_entity(value: str) -> str:
@@ -114,9 +130,23 @@ def validate_order_safety(
     specs_by_symbol: Optional[Dict[str, SymbolSpecSnapshot]] = None,
     signal_record: Optional[Dict[str, Any]] = None,
     unresolved_intents: Optional[List[Dict[str, Any]]] = None,
+    selected_instrument: Optional[str] = None,
+    lock_generation: Optional[int] = None,
+    selected_broker_symbol: Optional[str] = None,
 ) -> OrderValidationResponse:
     now = now_epoch if now_epoch is not None else int(time.time())
     reasons: List[str] = []
+
+    target_instrument = (selected_instrument or settings.selected_instrument).strip().upper()
+    if target_instrument not in SUPPORTED_INSTRUMENTS:
+        reasons.append(f"Invalid active hard-lock instrument '{target_instrument}'.")
+
+    req_sym = req.symbol.strip().upper()
+    if not is_symbol_locked_match(req_sym, target_instrument, selected_broker_symbol):
+        reasons.append(
+            f"Instrument hard lock violation: active instrument is {target_instrument}, "
+            f"order request for '{req.symbol}' is rejected."
+        )
 
     if require_execution_enabled and not execution_enabled:
         reasons.append("Execution is DISABLED by safety policy. Explicitly authorize DEMO execution first.")
@@ -127,6 +157,23 @@ def validate_order_safety(
         )
 
     if signal_record is not None:
+        sig_sym = str(signal_record.get("symbol") or "").strip().upper()
+        if sig_sym and sig_sym != target_instrument:
+            reasons.append(
+                f"Instrument hard lock violation: signal '{signal_record.get('signal_id')}' targets '{sig_sym}' "
+                f"(active={target_instrument})."
+            )
+        if signal_record.get("archived"):
+            reasons.append(
+                f"Stale signal '{signal_record.get('signal_id')}' is archived and invalidated after instrument switch."
+            )
+        if lock_generation is not None:
+            sig_gen = int(signal_record.get("instrument_lock_generation") or signal_record.get("lock_version") or 1)
+            if sig_gen != int(lock_generation):
+                reasons.append(
+                    f"Stale signal '{signal_record.get('signal_id')}' from lock generation {sig_gen} rejected "
+                    f"(active generation={lock_generation})."
+                )
         raw_sig_status = str(signal_record.get("status") or signal_record.get("execution_status") or "")
         sig_status = normalize_signal_status(raw_sig_status)
         sig_exp = int(signal_record.get("expires_epoch", 0))
@@ -344,11 +391,31 @@ def _rsi_latest(closes: List[float], period: int = 14) -> Optional[float]:
 
 
 class SignalScanner:
-    """Scans real MT5 OHLC candles with persistent deduplication across restarts."""
+    """Scans real MT5 OHLC candles strictly for the locked single instrument across restarts."""
 
-    def __init__(self, settings: BridgeSettings) -> None:
+    def __init__(self, settings: BridgeSettings, lock_generation: int = 1) -> None:
         self._settings = settings
+        self._selected_instrument: str = validate_single_instrument(settings.selected_instrument)
+        self._lock_generation: int = max(1, int(lock_generation))
         self._seen_signal_keys: Dict[str, int] = {}
+
+    @property
+    def selected_instrument(self) -> str:
+        return self._selected_instrument
+
+    @property
+    def lock_generation(self) -> int:
+        return self._lock_generation
+
+    def configure_lock(
+        self,
+        selected_instrument: str,
+        lock_generation: int,
+        known_keys: Optional[Dict[str, int]] = None,
+    ) -> None:
+        self._selected_instrument = validate_single_instrument(selected_instrument)
+        self._lock_generation = max(1, int(lock_generation))
+        self._seen_signal_keys = dict(known_keys or {})
 
     def seed_seen_keys(self, keys: Dict[str, int]) -> None:
         if keys:
@@ -362,7 +429,12 @@ class SignalScanner:
         now_epoch: Optional[int] = None,
     ) -> Optional[SignalItem]:
         now = now_epoch if now_epoch is not None else int(time.time())
-        if quote is None or not quote.spec.available or quote.spec.trade_mode == "DISABLED":
+        if quote is None:
+            return None
+        req_sym = (quote.requested_symbol or "").strip().upper()
+        if req_sym != self._selected_instrument:
+            return None
+        if not quote.spec.available or quote.spec.trade_mode == "DISABLED":
             return None
         quote_age = max(0, now - quote.tick_epoch)
         if quote_age > self._settings.max_quote_age_sec:
@@ -450,4 +522,7 @@ class SignalScanner:
             created_utc=epoch_to_utc(now),
             updated_utc=epoch_to_utc(now),
             expires_utc=epoch_to_utc(expires_epoch),
+            instrument_lock_generation=self._lock_generation,
+            lock_version=self._lock_generation,
+            archived=False,
         )

@@ -1,5 +1,7 @@
 package com.example.ui.screens
 
+import androidx.compose.foundation.background
+import androidx.compose.foundation.border
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Column
 import androidx.compose.foundation.layout.PaddingValues
@@ -22,16 +24,19 @@ import androidx.compose.material3.CircularProgressIndicator
 import androidx.compose.material3.FilterChip
 import androidx.compose.material3.FilterChipDefaults
 import androidx.compose.material3.Icon
+import androidx.compose.material3.LinearProgressIndicator
 import androidx.compose.material3.MaterialTheme
 import androidx.compose.material3.Text
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
+import androidx.compose.ui.draw.clip
 import androidx.compose.ui.platform.testTag
 import androidx.compose.ui.unit.dp
 import com.example.domain.model.AiInsightState
 import com.example.domain.model.ConnectionStatus
+import com.example.domain.model.normalizeSupportedInstrument
 import com.example.ui.AegisUiState
 import com.example.ui.components.AegisGlassCard
 import com.example.ui.components.StatusPillBadge
@@ -41,6 +46,7 @@ import com.example.ui.theme.AegisCrimson
 import com.example.ui.theme.AegisCyan
 import com.example.ui.theme.AegisEmerald
 import com.example.ui.theme.AegisGold
+import com.example.ui.theme.AegisInsetPanel
 import com.example.ui.theme.AegisPanelElevated
 import com.example.ui.theme.AegisTextMuted
 import com.example.ui.theme.AegisTextPrimary
@@ -57,6 +63,9 @@ fun MarketsScreen(
     modifier: Modifier = Modifier
 ) {
     val isConnected = state.account.connectionStatus == ConnectionStatus.CONNECTED
+    val activeInstrument = normalizeSupportedInstrument(state.account.selectedInstrument)
+        ?: normalizeSupportedInstrument(state.config.mt5Symbol)
+        ?: "XAUUSD"
     val quote = state.quote
     val candles = when (state.selectedChartTimeframe) {
         "M5" -> quote.m5Candles
@@ -66,7 +75,7 @@ fun MarketsScreen(
 
     val listState = rememberLazyListState()
     LaunchedEffect(state.aiInsightState) {
-        if (state.aiInsightState is AiInsightState.Loading) {
+        if (state.aiInsightState is AiInsightState.Loading || state.aiInsightState is AiInsightState.Retrying) {
             listState.animateScrollToItem(2)
         }
     }
@@ -170,6 +179,7 @@ fun MarketsScreen(
                 XauUsdCandlestickChart(
                     candles = candles,
                     currentBid = quote.bid,
+                    symbolLabel = activeInstrument,
                     modifier = Modifier
                         .fillMaxWidth()
                         .height(240.dp)
@@ -200,13 +210,37 @@ fun MarketsScreen(
 
         // Gemini AI Market & Regime Analyst
         item {
-            AegisGlassCard(highlighted = true) {
+            val aiState = state.aiInsightState
+            val (badgeText, badgeColor) = when (aiState) {
+                is AiInsightState.Idle -> "READY" to AegisTextMuted
+                is AiInsightState.Loading -> "ANALYZING" to AegisCyan
+                is AiInsightState.Retrying -> "RETRY ${aiState.attempt}/${aiState.maxAttempts}" to AegisGold
+                is AiInsightState.Streaming -> "STREAMING" to AegisCyan
+                is AiInsightState.Success -> {
+                    val label = if (aiState.attemptsMade > 1) {
+                        "LIVE • ${aiState.attemptsMade} TRIES"
+                    } else {
+                        "LIVE BRIEF"
+                    }
+                    label to AegisEmerald
+                }
+                is AiInsightState.Error -> {
+                    val label = if (aiState.isRetryableError) "UNREACHABLE" else "ATTN NEEDED"
+                    label to AegisCrimson
+                }
+            }
+
+            AegisGlassCard(
+                highlighted = true,
+                modifier = Modifier.testTag("gemini_analyst_card")
+            ) {
                 Row(
                     modifier = Modifier.fillMaxWidth(),
                     horizontalArrangement = Arrangement.SpaceBetween,
-                    verticalAlignment = Alignment.CenterVertically
+                    verticalAlignment = Alignment.Top
                 ) {
                     Row(
+                        modifier = Modifier.weight(1f),
                         verticalAlignment = Alignment.CenterVertically,
                         horizontalArrangement = Arrangement.spacedBy(8.dp)
                     ) {
@@ -224,62 +258,172 @@ fun MarketsScreen(
                             )
                         }
                     }
+                    Spacer(modifier = Modifier.width(8.dp))
+                    StatusPillBadge(
+                        text = badgeText,
+                        accentColor = badgeColor,
+                        modifier = Modifier.testTag("gemini_status_badge")
+                    )
                 }
                 Spacer(modifier = Modifier.height(10.dp))
 
-                when (val ai = state.aiInsightState) {
+                when (aiState) {
                     is AiInsightState.Idle -> {
                         Text(
-                            text = "Generate an AI commentary grounded in your live account balance, XAUUSD regime, and 6 specialist agents.",
+                            text = "Generate an AI commentary grounded in your live account balance, $activeInstrument regime, and 6 specialist agents.",
                             style = MaterialTheme.typography.bodyMedium,
                             color = AegisTextSecondary
                         )
                     }
                     is AiInsightState.Loading -> {
-                        Row(verticalAlignment = Alignment.CenterVertically) {
+                        Row(
+                            verticalAlignment = Alignment.CenterVertically,
+                            modifier = Modifier
+                                .fillMaxWidth()
+                                .clip(RoundedCornerShape(10.dp))
+                                .background(AegisInsetPanel)
+                                .border(1.dp, AegisCyan.copy(alpha = 0.35f), RoundedCornerShape(10.dp))
+                                .padding(12.dp)
+                                .testTag("gemini_loading_status")
+                        ) {
                             CircularProgressIndicator(
                                 modifier = Modifier.size(18.dp),
                                 color = AegisCyan,
                                 strokeWidth = 2.dp
                             )
                             Spacer(modifier = Modifier.width(10.dp))
+                            Column {
+                                Text(
+                                    text = "Synthesizing live telemetry with Gemini...",
+                                    style = MaterialTheme.typography.bodyMedium,
+                                    color = AegisCyan
+                                )
+                                Text(
+                                    text = "Streaming 4-section institutional brief from Firebase AI Logic",
+                                    style = MaterialTheme.typography.labelSmall,
+                                    color = AegisTextMuted
+                                )
+                            }
+                        }
+                    }
+                    is AiInsightState.Retrying -> {
+                        val total = aiState.nextDelaySec.coerceAtLeast(1).toFloat()
+                        val elapsed = (aiState.nextDelaySec - aiState.remainingSec).coerceAtLeast(0).toFloat()
+                        val progress = (elapsed / total).coerceIn(0.05f, 1f)
+                        Column(
+                            modifier = Modifier
+                                .fillMaxWidth()
+                                .clip(RoundedCornerShape(10.dp))
+                                .background(AegisInsetPanel)
+                                .border(1.dp, AegisGold.copy(alpha = 0.45f), RoundedCornerShape(10.dp))
+                                .padding(12.dp)
+                                .testTag("gemini_retry_status_card"),
+                            verticalArrangement = Arrangement.spacedBy(8.dp)
+                        ) {
+                            Row(verticalAlignment = Alignment.CenterVertically) {
+                                CircularProgressIndicator(
+                                    modifier = Modifier.size(16.dp),
+                                    color = AegisGold,
+                                    strokeWidth = 2.dp
+                                )
+                                Spacer(modifier = Modifier.width(8.dp))
+                                Text(
+                                    text = "Intermittent network issue — retrying (${aiState.attempt}/${aiState.maxAttempts})",
+                                    style = MaterialTheme.typography.labelLarge,
+                                    color = AegisGold
+                                )
+                            }
                             Text(
-                                text = "Synthesizing live telemetry with Gemini...",
-                                style = MaterialTheme.typography.bodyMedium,
-                                color = AegisCyan
+                                text = "${aiState.reason}. Next attempt in ${aiState.remainingSec}s (${aiState.nextDelaySec}s exponential backoff).",
+                                style = MaterialTheme.typography.bodySmall,
+                                color = AegisTextSecondary
+                            )
+                            LinearProgressIndicator(
+                                progress = { progress },
+                                color = AegisGold,
+                                trackColor = AegisGold.copy(alpha = 0.2f),
+                                modifier = Modifier
+                                    .fillMaxWidth()
+                                    .height(4.dp)
+                                    .clip(RoundedCornerShape(50))
                             )
                         }
                     }
                     is AiInsightState.Streaming -> {
-                        Text(
-                            text = ai.text,
-                            style = MaterialTheme.typography.bodyMedium,
-                            color = AegisTextPrimary
-                        )
+                        Column(verticalArrangement = Arrangement.spacedBy(8.dp)) {
+                            Text(
+                                text = aiState.text,
+                                style = MaterialTheme.typography.bodyMedium,
+                                color = AegisTextPrimary
+                            )
+                            Text(
+                                text = "Streaming live Gemini response (attempt ${aiState.attempt})...",
+                                style = MaterialTheme.typography.labelSmall,
+                                color = AegisCyan
+                            )
+                        }
                     }
                     is AiInsightState.Success -> {
-                        Text(
-                            text = ai.text,
-                            style = MaterialTheme.typography.bodyMedium,
-                            color = AegisTextPrimary
-                        )
+                        val generatedStr = SimpleDateFormat("HH:mm:ss", Locale.US).format(Date(aiState.generatedAtMs))
+                        Column(verticalArrangement = Arrangement.spacedBy(8.dp)) {
+                            Text(
+                                text = aiState.text,
+                                style = MaterialTheme.typography.bodyMedium,
+                                color = AegisTextPrimary
+                            )
+                            Text(
+                                text = if (aiState.attemptsMade > 1) {
+                                    "Generated at $generatedStr • Recovered after ${aiState.attemptsMade} attempts"
+                                } else {
+                                    "Generated at $generatedStr"
+                                },
+                                style = MaterialTheme.typography.labelSmall,
+                                color = AegisTextMuted
+                            )
+                        }
                     }
                     is AiInsightState.Error -> {
-                        Text(
-                            text = ai.message,
-                            style = MaterialTheme.typography.bodyMedium,
-                            color = AegisCrimson,
-                            modifier = Modifier.testTag("ai_error_message")
-                        )
+                        Column(
+                            modifier = Modifier
+                                .fillMaxWidth()
+                                .clip(RoundedCornerShape(10.dp))
+                                .background(AegisInsetPanel)
+                                .border(1.dp, AegisCrimson.copy(alpha = 0.4f), RoundedCornerShape(10.dp))
+                                .padding(12.dp),
+                            verticalArrangement = Arrangement.spacedBy(4.dp)
+                        ) {
+                            Text(
+                                text = aiState.message,
+                                style = MaterialTheme.typography.bodyMedium,
+                                color = AegisCrimson,
+                                modifier = Modifier.testTag("ai_error_message")
+                            )
+                            if (aiState.attemptsMade > 1) {
+                                Text(
+                                    text = "Exhausted ${aiState.attemptsMade} automatic exponential backoff attempts.",
+                                    style = MaterialTheme.typography.labelSmall,
+                                    color = AegisTextMuted
+                                )
+                            }
+                        }
                     }
                 }
 
                 Spacer(modifier = Modifier.height(12.dp))
+                val isBusy = aiState is AiInsightState.Loading || aiState is AiInsightState.Streaming
+                val buttonLabel = when (aiState) {
+                    is AiInsightState.Loading,
+                    is AiInsightState.Streaming -> "Generating Live Briefing..."
+                    is AiInsightState.Retrying -> "Retry Now (Skip ${aiState.remainingSec}s Wait)"
+                    is AiInsightState.Error -> "Retry Gemini Analysis"
+                    is AiInsightState.Idle,
+                    is AiInsightState.Success -> "Analyze Live Market & Account"
+                }
                 Button(
                     onClick = onTriggerGeminiBriefing,
-                    enabled = state.aiInsightState !is AiInsightState.Loading && state.aiInsightState !is AiInsightState.Streaming,
+                    enabled = !isBusy,
                     colors = ButtonDefaults.buttonColors(
-                        containerColor = AegisCyan,
+                        containerColor = if (aiState is AiInsightState.Retrying) AegisGold else AegisCyan,
                         contentColor = AegisBackground
                     ),
                     shape = RoundedCornerShape(10.dp),
@@ -291,11 +435,7 @@ fun MarketsScreen(
                     Icon(Icons.Default.AutoAwesome, contentDescription = null, modifier = Modifier.size(18.dp))
                     Spacer(modifier = Modifier.width(8.dp))
                     Text(
-                        text = if (state.aiInsightState is AiInsightState.Error) {
-                            "Retry Gemini Analysis"
-                        } else {
-                            "Analyze Live Market & Account"
-                        },
+                        text = buttonLabel,
                         style = MaterialTheme.typography.titleSmall
                     )
                 }

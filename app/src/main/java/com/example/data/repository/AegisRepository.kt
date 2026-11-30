@@ -42,10 +42,12 @@ import com.example.domain.model.OpenPosition
 import com.example.domain.model.PendingOrder
 import com.example.domain.model.RiskConfig
 import com.example.domain.model.RiskStatus
+import com.example.domain.model.SUPPORTED_TRADING_INSTRUMENTS
 import com.example.domain.model.ScannedSignal
 import com.example.domain.model.SignalDirection
 import com.example.domain.model.SignalStatus
 import com.example.domain.model.StreamConnectionState
+import com.example.domain.model.normalizeSupportedInstrument
 import com.example.domain.quant.AgentEngine
 import com.example.domain.quant.Indicators
 import com.example.security.StoredConnectionConfig
@@ -194,16 +196,37 @@ class AegisRepository(
     val backtestReport: StateFlow<BacktestReport?> = _backtestReport
 
     private val _localSignals = MutableStateFlow<List<ScannedSignal>>(emptyList())
+    private val _archivedRemoteSignals = MutableStateFlow<List<ScannedSignal>>(emptyList())
 
-    val scannedSignals: StateFlow<List<ScannedSignal>> = combine(
-        bridgeClient.bridgeSignals,
-        _localSignals,
-        signalHistoryDao.observeRecentSignals().map { rows -> rows.map { it.toDomain() } }
-    ) { remote, local, persisted ->
-        (remote + persisted + local)
+    val scannedSignals: StateFlow<List<ScannedSignal>> = storedConfig.flatMapLatest { cfg ->
+        val activeInst = normalizeSupportedInstrument(cfg.mt5Symbol) ?: "XAUUSD"
+        val activeGen = cfg.instrumentLockGeneration.coerceAtLeast(1)
+        combine(
+            bridgeClient.bridgeSignals,
+            _localSignals,
+            signalHistoryDao.observeActiveSignalsForLock(activeInst, activeGen).map { rows -> rows.map { it.toDomain() } }
+        ) { remote, local, persisted ->
+            (remote + persisted + local)
+                .filter { sig ->
+                    normalizeSupportedInstrument(sig.symbol) == activeInst &&
+                        !sig.archived &&
+                        sig.instrumentLockGeneration == activeGen
+                }
+                .distinctBy { it.id }
+                .sortedByDescending { it.createdAtMs }
+                .take(100)
+        }
+    }.stateIn(scope, SharingStarted.Eagerly, emptyList())
+
+    val archivedSignals: StateFlow<List<ScannedSignal>> = combine(
+        _archivedRemoteSignals,
+        signalHistoryDao.observeArchivedSignals().map { rows -> rows.map { it.toDomain() } }
+    ) { remoteArchived, localArchived ->
+        (remoteArchived + localArchived)
+            .map { if (it.archived) it else it.copy(archived = true) }
             .distinctBy { it.id }
             .sortedByDescending { it.createdAtMs }
-            .take(100)
+            .take(200)
     }.stateIn(scope, SharingStarted.Eagerly, emptyList())
 
     val alerts: StateFlow<List<AegisAlert>> = alertDao.observeAllAlerts()
@@ -251,11 +274,19 @@ class AegisRepository(
         }
         scope.launch {
             bridgeClient.bridgeSignals.collect { remoteSignals ->
-                if (remoteSignals.isNotEmpty()) {
-                    signalHistoryDao.upsertAll(remoteSignals.map { it.toEntity() })
+                val cfg = storedConfig.value
+                val activeInst = normalizeSupportedInstrument(cfg.mt5Symbol) ?: "XAUUSD"
+                val activeGen = cfg.instrumentLockGeneration.coerceAtLeast(1)
+                val activeOnly = remoteSignals.filter { sig ->
+                    normalizeSupportedInstrument(sig.symbol) == activeInst &&
+                        !sig.archived &&
+                        sig.instrumentLockGeneration == activeGen
+                }
+                if (activeOnly.isNotEmpty()) {
+                    signalHistoryDao.upsertAll(activeOnly.map { it.toEntity() })
                     val sync = firestoreSync
                     if (sync != null && !activeUid.isNullOrBlank()) {
-                        remoteSignals.take(25).forEach { sig -> sync.upsertSignal(sig) }
+                        activeOnly.take(25).forEach { sig -> sync.upsertSignal(sig) }
                     }
                 }
             }
@@ -265,9 +296,10 @@ class AegisRepository(
                 if (remoteAlerts.isNotEmpty()) {
                     val inserted = alertDao.upsertAuthoritative(remoteAlerts.map { it.toEntity() })
                     val sync = firestoreSync
+                    val activeInst = storedConfig.value.mt5Symbol
                     inserted.forEach { entity ->
                         val domain = entity.toDomain()
-                        notificationManager.notifyIfEligible(domain)
+                        notificationManager.notifyIfEligible(domain, activeInst)
                         if (sync != null && !activeUid.isNullOrBlank()) {
                             sync.upsertAlert(domain)
                         }
@@ -280,7 +312,7 @@ class AegisRepository(
                 val inserted = alertDao.upsertAuthoritative(listOf(liveAlert.toEntity()))
                 val sync = firestoreSync
                 if (inserted.isNotEmpty()) {
-                    notificationManager.notifyIfEligible(liveAlert)
+                    notificationManager.notifyIfEligible(liveAlert, storedConfig.value.mt5Symbol)
                 }
                 if (sync != null && !activeUid.isNullOrBlank()) {
                     sync.upsertAlert(liveAlert)
@@ -424,8 +456,13 @@ class AegisRepository(
                 if (acc.connectionStatus != ConnectionStatus.CONNECTED) return@collect
                 if (!cfg.autoShareSignalsEnabled || cfg.signalWebhookUrl.isBlank()) return@collect
 
+                val activeInst = normalizeSupportedInstrument(cfg.mt5Symbol) ?: "XAUUSD"
+                val activeGen = cfg.instrumentLockGeneration.coerceAtLeast(1)
                 val nowSec = System.currentTimeMillis() / 1000L
                 for (signal in signals) {
+                    if (signal.archived) continue
+                    if (normalizeSupportedInstrument(signal.symbol) != activeInst) continue
+                    if (signal.instrumentLockGeneration != activeGen) continue
                     if (signal.direction != SignalDirection.BUY && signal.direction != SignalDirection.SELL) continue
                     val expires = signal.expiresEpochSec
                     if (expires != null && expires < nowSec) continue
@@ -638,26 +675,31 @@ class AegisRepository(
         bridgeBaseUrl: String,
         bridgeAuthToken: String
     ) {
+        val currentCfg = storedConfig.value
+        val normalizedSym = normalizeSupportedInstrument(symbol) ?: currentCfg.mt5Symbol
+        val alreadyConnected = currentCfg.connectionType == ConnectionType.AEGIS_BRIDGE &&
+            accountTelemetry.value.connectionStatus == ConnectionStatus.CONNECTED
+        val effectiveSymbol = if (alreadyConnected) currentCfg.mt5Symbol else normalizedSym
         val cleanBroker = broker.trim().ifBlank { "Deriv.com Limited" }
         val cleanServer = server.trim()
-        val effectiveToken = bridgeAuthToken.trim().ifBlank { storedConfig.value.bridgeAuthToken }
+        val effectiveToken = bridgeAuthToken.trim().ifBlank { currentCfg.bridgeAuthToken }
         cryptoStore.saveBridgeSettings(
             login = login,
             broker = cleanBroker,
             server = cleanServer,
-            symbol = symbol,
+            symbol = effectiveSymbol,
             lotSize = lotSize,
             bridgeBaseUrl = bridgeBaseUrl,
             bridgeAuthToken = effectiveToken
         )
         derivClient.disconnect()
         bridgeConnectionManager.connectWithConfig(
-            storedConfig.value.copy(
+            currentCfg.copy(
                 connectionType = ConnectionType.AEGIS_BRIDGE,
                 mt5Login = login.trim(),
                 mt5Broker = cleanBroker,
                 mt5Server = cleanServer,
-                mt5Symbol = symbol.trim().ifBlank { "XAUUSD" }.uppercase(Locale.US),
+                mt5Symbol = effectiveSymbol,
                 mt5LotSize = lotSize.coerceIn(0.01, 50.0),
                 bridgeBaseUrl = bridgeBaseUrl.trim().trimEnd('/'),
                 bridgeAuthToken = effectiveToken,
@@ -665,12 +707,68 @@ class AegisRepository(
             ),
             resetAuthFailure = true
         )
+        if (alreadyConnected && normalizedSym != effectiveSymbol) {
+            selectTradingInstrument(normalizedSym)
+        }
         appendJournal(
             JournalCategory.CONNECTION,
             JournalSeverity.INFO,
             "Windows MT5 Bridge Connected",
-            "Bridge URL ${bridgeBaseUrl.trim().trimEnd('/')} • Broker: $cleanBroker • Server: ${cleanServer.ifBlank { "MT5 Terminal Active" }} • Symbol: $symbol (Auto-scan & verified DEMO_ONLY execution enabled)."
+            "Bridge URL ${bridgeBaseUrl.trim().trimEnd('/')} • Broker: $cleanBroker • Server: ${cleanServer.ifBlank { "MT5 Terminal Active" }} • Locked Instrument: ${storedConfig.value.mt5Symbol}"
         )
+    }
+
+    suspend fun selectTradingInstrument(instrument: String): Result<String> {
+        val normalized = normalizeSupportedInstrument(instrument)
+            ?: return Result.failure(
+                IllegalArgumentException(
+                    "Unsupported instrument '$instrument'. Select one of: ${SUPPORTED_TRADING_INSTRUMENTS.joinToString(", ")}."
+                )
+            )
+        val cfg = storedConfig.value
+        if (cfg.connectionType != ConnectionType.AEGIS_BRIDGE ||
+            !bridgeClient.hasCredentials() ||
+            accountTelemetry.value.connectionStatus != ConnectionStatus.CONNECTED
+        ) {
+            val msg = "Instrument switch rejected: Windows MT5 bridge must be connected and verified before switching instruments."
+            appendJournal(JournalCategory.RISK_VETO, JournalSeverity.WARNING, "Instrument Switch Blocked", msg)
+            return Result.failure(IllegalStateException(msg))
+        }
+
+        val switchRes = bridgeClient.selectInstrument(normalized)
+        if (switchRes.isFailure) {
+            val errMsg = switchRes.exceptionOrNull()?.message ?: "Instrument switch rejected by Windows bridge."
+            appendJournal(JournalCategory.RISK_VETO, JournalSeverity.ERROR, "Instrument Switch Rejected", errMsg)
+            return Result.failure(IllegalStateException(errMsg))
+        }
+
+        val diag = switchRes.getOrThrow()
+        val confirmedInst = normalizeSupportedInstrument(diag.selectedInstrument) ?: normalized
+        val confirmedGen = diag.instrumentLockGeneration.coerceAtLeast(1)
+
+        cryptoStore.updateSelectedInstrument(confirmedInst, confirmedGen)
+        signalHistoryDao.invalidateAndArchiveSignalsBeforeSwitch(
+            newSymbol = confirmedInst,
+            newGeneration = confirmedGen,
+            reason = "Instrument switched to $confirmedInst (Gen #$confirmedGen)"
+        )
+        _localSignals.value = _localSignals.value.filter { sig ->
+            !sig.archived &&
+                normalizeSupportedInstrument(sig.symbol) == confirmedInst &&
+                sig.instrumentLockGeneration == confirmedGen
+        }
+        lastProcessedSignalKey = null
+        sharedSignalIds.clear()
+        bridgeClient.fetchArchivedSignals(limit = 50, offset = 0).onSuccess { page ->
+            _archivedRemoteSignals.value = page.items
+            if (page.items.isNotEmpty()) {
+                signalHistoryDao.upsertAll(page.items.map { it.toEntity() })
+            }
+        }
+        val brokerLabel = diag.selectedBrokerSymbol ?: confirmedInst
+        val summary = "Hard-locked to $confirmedInst ($brokerLabel) • Lock Gen #$confirmedGen"
+        appendJournal(JournalCategory.SYSTEM, JournalSeverity.SUCCESS, "Instrument Hard-Locked", summary)
+        return Result.success(summary)
     }
 
     suspend fun setBackgroundMonitoringEnabled(enabled: Boolean) {
@@ -783,15 +881,32 @@ class AegisRepository(
     fun scanChartNow(timeframe: String): ScannedSignal? {
         val acc = accountTelemetry.value
         val quote = marketQuote.value
+        val cfg = storedConfig.value
+        val activeInst = normalizeSupportedInstrument(cfg.mt5Symbol) ?: "XAUUSD"
+        val quoteInst = normalizeSupportedInstrument(quote.symbol)
         val connected = acc.connectionStatus == ConnectionStatus.CONNECTED
         if (!connected || quote.bid == null || quote.m1Candles.size < 30) {
+            return null
+        }
+        if (quoteInst != null && quoteInst != activeInst) {
+            appendJournal(
+                JournalCategory.RISK_VETO,
+                JournalSeverity.WARNING,
+                "Scan Blocked by Hard Lock",
+                "Quote symbol ${quote.symbol} does not match locked instrument $activeInst."
+            )
             return null
         }
         if (acc.connectionType == ConnectionType.AEGIS_BRIDGE) {
             scope.launch {
                 bridgeClient.triggerSignalScanNow().onSuccess { remoteSigs ->
-                    if (remoteSigs.isNotEmpty()) {
-                        signalHistoryDao.upsertAll(remoteSigs.map { it.toEntity() })
+                    val matching = remoteSigs.filter { sig ->
+                        !sig.archived &&
+                            normalizeSupportedInstrument(sig.symbol) == activeInst &&
+                            sig.instrumentLockGeneration == cfg.instrumentLockGeneration.coerceAtLeast(1)
+                    }
+                    if (matching.isNotEmpty()) {
+                        signalHistoryDao.upsertAll(matching.map { it.toEntity() })
                     }
                 }
             }
@@ -821,8 +936,8 @@ class AegisRepository(
         val epoch = tfCandles.lastOrNull()?.epochSec ?: (System.currentTimeMillis() / 1000L)
         val rr = if (sl != null && sl != entry && tp != null) kotlin.math.abs(tp - entry) / kotlin.math.abs(entry - sl) else null
         val sig = ScannedSignal(
-            id = "manual_${quote.symbol}_${timeframe}_$epoch",
-            symbol = quote.symbol,
+            id = "manual_${activeInst}_${timeframe}_$epoch",
+            symbol = activeInst,
             timeframe = timeframe,
             direction = coord.action,
             confidence = coord.confidence,
@@ -846,32 +961,46 @@ class AegisRepository(
             rsi14 = quote.rsi14,
             atr14 = atr,
             spreadPoints = quote.spreadPoints,
-            quoteAgeSec = quote.quoteAgeSec?.toInt()
+            quoteAgeSec = quote.quoteAgeSec?.toInt(),
+            instrumentLockGeneration = cfg.instrumentLockGeneration.coerceAtLeast(1),
+            archived = false
         )
         _localSignals.value = (listOf(sig) + _localSignals.value).distinctBy { it.id }.take(25)
         scope.launch { signalHistoryDao.upsert(sig.toEntity()) }
         appendJournal(
             JournalCategory.SIGNAL,
             JournalSeverity.INFO,
-            "Chart Scan ($timeframe): ${coord.action.label} ${quote.symbol}",
+            "Chart Scan ($timeframe): ${coord.action.label} $activeInst",
             "${coord.consensusSummary} @ ${String.format(Locale.US, "%.2f", entry)}"
         )
         return sig
     }
 
     fun formatSignalShareText(signal: ScannedSignal): String {
-        val ts = DateFormatters.formatClosedTrade(signal.createdAtMs)
+        val cfg = storedConfig.value
+        val activeInst = normalizeSupportedInstrument(cfg.mt5Symbol) ?: "XAUUSD"
+        val activeGen = cfg.instrumentLockGeneration.coerceAtLeast(1)
+        val sigInst = normalizeSupportedInstrument(signal.symbol)
+        if (signal.archived || sigInst != activeInst || signal.instrumentLockGeneration != activeGen) {
+            return "[BLOCKED BY HARD LOCK] Signal ${signal.id} (${signal.symbol}, Gen #${signal.instrumentLockGeneration}) cannot be shared while locked to $activeInst (Gen #$activeGen)."
+        }
+        val ts = DateFormatters.formatUtcDateTime(signal.createdAtMs)
+        val rrText = signal.riskRewardRatio?.let { String.format(Locale.US, "1 : %.2f", it) } ?: "--"
         return buildString {
             appendLine("AEGIS LIVE MT5 SIGNAL")
-            appendLine("Symbol: ${signal.symbol} (${signal.timeframe})")
+            appendLine("Signal ID: ${signal.id}")
+            appendLine("Instrument: ${signal.symbol} (${signal.timeframe})")
+            appendLine("Lock Generation: #$activeGen")
             appendLine("Direction: ${signal.direction.label}")
             appendLine("Entry: ${String.format(Locale.US, "%.2f", signal.entryPrice)}")
             appendLine("Stop Loss: ${signal.stopLoss?.let { String.format(Locale.US, "%.2f", it) } ?: "--"}")
             appendLine("Take Profit: ${signal.takeProfit?.let { String.format(Locale.US, "%.2f", it) } ?: "--"}")
+            appendLine("Risk/Reward: $rrText")
+            appendLine("Strategy: ${signal.strategy}")
             appendLine("Confidence: ${(signal.confidence * 100).toInt()}% • Regime: ${signal.regime.label}")
             appendLine("Source: ${signal.sourceBroker}")
             appendLine("Analysis: ${signal.rationale}")
-            append("Time: $ts")
+            append("Timestamp: $ts")
         }
     }
 
@@ -905,7 +1034,15 @@ class AegisRepository(
         firestoreSignalsJob = scope.launch {
             sync.observeSignals(uid).collect { cloudSignals ->
                 if (cloudSignals.isNotEmpty()) {
-                    signalHistoryDao.upsertAll(cloudSignals.map { it.toEntity() })
+                    val cfg = storedConfig.value
+                    val activeInst = normalizeSupportedInstrument(cfg.mt5Symbol) ?: "XAUUSD"
+                    val activeGen = cfg.instrumentLockGeneration.coerceAtLeast(1)
+                    val isolated = cloudSignals.map { sig ->
+                        val mismatch = normalizeSupportedInstrument(sig.symbol) != activeInst ||
+                            sig.instrumentLockGeneration != activeGen
+                        if (mismatch && !sig.archived) sig.copy(archived = true) else sig
+                    }
+                    signalHistoryDao.upsertAll(isolated.map { it.toEntity() })
                 }
             }
         }
@@ -932,16 +1069,31 @@ class AegisRepository(
             return Result.success(Unit)
         }
         val sigRes = bridgeClient.fetchSignalsHistory(limit = 50, offset = 0)
+        val archRes = bridgeClient.fetchArchivedSignals(limit = 50, offset = 0)
         val alertRes = bridgeClient.fetchAlerts(limit = 100, offset = 0)
         bridgeClient.syncAllOnce()
 
+        val activeInst = normalizeSupportedInstrument(cfg.mt5Symbol) ?: "XAUUSD"
+        val activeGen = cfg.instrumentLockGeneration.coerceAtLeast(1)
+
         sigRes.onSuccess { page ->
-            if (page.items.isNotEmpty()) {
-                signalHistoryDao.upsertAll(page.items.map { it.toEntity() })
+            val matching = page.items.filter { sig ->
+                !sig.archived &&
+                    normalizeSupportedInstrument(sig.symbol) == activeInst &&
+                    sig.instrumentLockGeneration == activeGen
+            }
+            if (matching.isNotEmpty()) {
+                signalHistoryDao.upsertAll(matching.map { it.toEntity() })
                 val sync = firestoreSync
                 if (sync != null && !activeUid.isNullOrBlank()) {
-                    page.items.take(25).forEach { sig -> sync.upsertSignal(sig) }
+                    matching.take(25).forEach { sig -> sync.upsertSignal(sig) }
                 }
+            }
+        }
+        archRes.onSuccess { page ->
+            _archivedRemoteSignals.value = page.items
+            if (page.items.isNotEmpty()) {
+                signalHistoryDao.upsertAll(page.items.map { it.toEntity() })
             }
         }
         alertRes.onSuccess { page ->
@@ -950,7 +1102,7 @@ class AegisRepository(
                 val sync = firestoreSync
                 inserted.forEach { entity ->
                     val domain = entity.toDomain()
-                    notificationManager.notifyIfEligible(domain)
+                    notificationManager.notifyIfEligible(domain, cfg.mt5Symbol)
                     if (sync != null && !activeUid.isNullOrBlank()) {
                         sync.upsertAlert(domain)
                     }
@@ -1032,7 +1184,7 @@ class AegisRepository(
         )
         val inserted = alertDao.upsertAuthoritative(listOf(alert.toEntity()))
         if (inserted.isNotEmpty()) {
-            notificationManager.notifyIfEligible(alert)
+            notificationManager.notifyIfEligible(alert, storedConfig.value.mt5Symbol)
             firestoreSync?.takeIf { !activeUid.isNullOrBlank() }?.upsertAlert(alert)
         }
     }

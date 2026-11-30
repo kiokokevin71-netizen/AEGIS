@@ -40,6 +40,10 @@ import androidx.compose.material3.OutlinedButton
 import androidx.compose.material3.Text
 import androidx.compose.material3.TextButton
 import androidx.compose.runtime.Composable
+import androidx.compose.runtime.getValue
+import androidx.compose.runtime.mutableStateOf
+import androidx.compose.runtime.remember
+import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
@@ -56,6 +60,7 @@ import com.example.domain.model.SignalDirection
 import com.example.domain.model.SignalStatus
 import com.example.domain.model.SignalsFilterState
 import com.example.domain.model.StreamConnectionState
+import com.example.domain.model.normalizeSupportedInstrument
 import com.example.ui.AegisUiState
 import com.example.ui.components.AegisGlassCard
 import com.example.ui.components.StatusPillBadge
@@ -90,11 +95,19 @@ fun SignalsScreen(
     val context = LocalContext.current
     val filter = state.signalsFilter
     val isConnected = state.account.connectionStatus == ConnectionStatus.CONNECTED
-    val availableSymbols = (listOfNotNull(state.config.mt5Symbol.takeIf { it.isNotBlank() }) +
-        state.scannedSignals.map { it.symbol })
-        .distinct()
-        .sorted()
-    val filtered = state.filteredSignals
+    val activeInstrument = normalizeSupportedInstrument(state.account.selectedInstrument)
+        ?: normalizeSupportedInstrument(state.config.mt5Symbol)
+        ?: "XAUUSD"
+    val activeLockGen = state.account.instrumentLockGeneration
+        .coerceAtLeast(state.config.instrumentLockGeneration)
+        .coerceAtLeast(1)
+    val availableSymbols = listOf(activeInstrument)
+    val filtered = state.filteredSignals.filter { sig ->
+        !sig.archived &&
+            normalizeSupportedInstrument(sig.symbol) == activeInstrument &&
+            sig.instrumentLockGeneration == activeLockGen
+    }
+    var showArchived by remember { mutableStateOf(false) }
 
     val streamAccent = when (state.streamState) {
         StreamConnectionState.LIVE_WS -> AegisEmerald
@@ -169,15 +182,16 @@ fun SignalsScreen(
                     Column(modifier = Modifier.weight(1f)) {
                         Text(
                             text = if (state.account.executionEnabled && state.account.isVirtual) {
-                                "DEMO EXECUTION ARMED • BRIDGE AUTHORIZED"
+                                "DEMO EXECUTION ARMED • $activeInstrument LOCKED (GEN #$activeLockGen)"
                             } else {
-                                "DEMO SIGNALS ONLY • EXECUTION DISABLED"
+                                "DEMO SIGNALS ONLY • $activeInstrument LOCKED (GEN #$activeLockGen)"
                             },
                             style = MaterialTheme.typography.labelMedium,
-                            color = if (state.account.executionEnabled && state.account.isVirtual) AegisGold else AegisCyan
+                            color = if (state.account.executionEnabled && state.account.isVirtual) AegisGold else AegisCyan,
+                            modifier = Modifier.testTag("signals_hard_lock_badge")
                         )
                         Text(
-                            text = "Signals remain DETECTED/VALIDATED until the Windows bridge confirms an MT5 demo fill.",
+                            text = "Active feed strictly isolated to $activeInstrument (Lock Gen #$activeLockGen). Cross-instrument historical signals are archived separately.",
                             style = MaterialTheme.typography.bodySmall,
                             color = AegisTextSecondary
                         )
@@ -391,6 +405,55 @@ fun SignalsScreen(
                 )
             }
         }
+
+        if (state.archivedSignals.isNotEmpty()) {
+            item {
+                AegisGlassCard(
+                    modifier = Modifier
+                        .fillMaxWidth()
+                        .testTag("archived_signals_section")
+                ) {
+                    Row(
+                        modifier = Modifier.fillMaxWidth(),
+                        horizontalArrangement = Arrangement.SpaceBetween,
+                        verticalAlignment = Alignment.CenterVertically
+                    ) {
+                        Column(modifier = Modifier.weight(1f)) {
+                            Text(
+                                text = "Archived Signals (${state.archivedSignals.size})",
+                                style = MaterialTheme.typography.titleSmall,
+                                color = AegisTextSecondary
+                            )
+                            Text(
+                                text = "Excluded from active feed, alerts, and sharing due to instrument switch or stale lock generation.",
+                                style = MaterialTheme.typography.labelSmall,
+                                color = AegisTextMuted
+                            )
+                        }
+                        TextButton(
+                            onClick = { showArchived = !showArchived },
+                            modifier = Modifier
+                                .heightIn(min = 48.dp)
+                                .testTag("toggle_archived_signals_button")
+                        ) {
+                            Text(if (showArchived) "Hide" else "View", color = AegisCyan)
+                        }
+                    }
+                }
+            }
+
+            if (showArchived) {
+                items(
+                    items = state.archivedSignals,
+                    key = { "arch_${it.id}" }
+                ) { archSig ->
+                    ArchivedSignalCard(
+                        signal = archSig,
+                        onClick = { onSelectSignal(archSig.id) }
+                    )
+                }
+            }
+        }
     }
 }
 
@@ -539,6 +602,45 @@ private fun SignalWindowCard(
                 text = "Tap for indicators →",
                 style = MaterialTheme.typography.labelSmall,
                 color = AegisCyan
+            )
+        }
+    }
+}
+
+@Composable
+private fun ArchivedSignalCard(
+    signal: ScannedSignal,
+    onClick: () -> Unit
+) {
+    AegisGlassCard(
+        onClick = onClick,
+        modifier = Modifier
+            .fillMaxWidth()
+            .testTag("archived_signal_card_${signal.id}")
+    ) {
+        Row(
+            modifier = Modifier.fillMaxWidth(),
+            horizontalArrangement = Arrangement.SpaceBetween,
+            verticalAlignment = Alignment.CenterVertically
+        ) {
+            Column(modifier = Modifier.weight(1f)) {
+                Text(
+                    text = "${signal.symbol} • ${signal.direction.label} (${signal.timeframe}) • Gen #${signal.instrumentLockGeneration}",
+                    style = MaterialTheme.typography.titleSmall,
+                    color = AegisTextSecondary
+                )
+                Text(
+                    text = signal.invalidatedReason ?: "Archived historical signal",
+                    style = MaterialTheme.typography.labelSmall,
+                    color = AegisTextMuted,
+                    maxLines = 1,
+                    overflow = TextOverflow.Ellipsis
+                )
+            }
+            StatusPillBadge(
+                text = "ARCHIVED",
+                accentColor = AegisGold,
+                showDot = false
             )
         }
     }

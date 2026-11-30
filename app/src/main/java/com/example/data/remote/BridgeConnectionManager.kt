@@ -534,6 +534,14 @@ class BridgeConnectionManager(
         }
 
         var diag: BridgeDiagnostics = syncRes.getOrThrow()
+        if (diag.selectedInstrument != cfg.mt5Symbol || diag.instrumentLockGeneration != cfg.instrumentLockGeneration) {
+            cryptoStore.updateSelectedInstrument(diag.selectedInstrument, diag.instrumentLockGeneration)
+            lastConfig = cfg.copy(
+                mt5Symbol = diag.selectedInstrument,
+                instrumentLockGeneration = diag.instrumentLockGeneration
+            )
+            lastConnectedSignature = buildConfigSignature(lastConfig)
+        }
         if (!startupAutomationSynced &&
             !operatorDisabledExecution &&
             diag.mt5Connected &&

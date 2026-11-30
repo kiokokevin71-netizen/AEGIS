@@ -1,5 +1,16 @@
 package com.example.domain.model
 
+val SUPPORTED_TRADING_INSTRUMENTS: List<String> = listOf("XAUUSD", "BTCUSD", "EURUSD", "GBPUSD")
+
+fun normalizeSupportedInstrument(raw: String?): String? {
+    val clean = raw?.trim()?.uppercase().orEmpty()
+    if (clean.isEmpty()) return null
+    val noPrefix = if (clean.startsWith("FRX") && clean.length > 3) clean.removePrefix("FRX") else clean
+    return SUPPORTED_TRADING_INSTRUMENTS.firstOrNull { inst ->
+        noPrefix == inst || noPrefix.startsWith(inst)
+    }
+}
+
 enum class ConnectionType {
     DERIV_WEBSOCKET,
     AEGIS_BRIDGE
@@ -150,7 +161,16 @@ data class AccountTelemetry(
     val fullName: String = "",
     val email: String = "",
     val statusMessage: String = "Not connected. Add your Deriv API token or AEGIS Windows Bridge URL.",
-    val lastSyncedEpochMs: Long? = null
+    val lastSyncedEpochMs: Long? = null,
+    val selectedInstrument: String = "XAUUSD",
+    val hardLockEnforced: Boolean = true,
+    val instrumentLockGeneration: Int = 1,
+    val selectedBrokerSymbol: String? = null,
+    val selectedInstrumentAvailable: Boolean = false,
+    val openPositionsForInstrument: Int = 0,
+    val pendingExecutionIntents: Int = 0,
+    val switchEligible: Boolean = false,
+    val switchBlockedReason: String? = null
 )
 
 data class DrawdownSample(
@@ -194,7 +214,16 @@ data class BridgeDiagnostics(
     val executionEnabled: Boolean = false,
     val resolvedSymbols: Map<String, String> = emptyMap(),
     val uptimeSec: Double = 0.0,
-    val lastError: String? = null
+    val lastError: String? = null,
+    val selectedInstrument: String = "XAUUSD",
+    val hardLockEnforced: Boolean = true,
+    val instrumentLockGeneration: Int = 1,
+    val selectedBrokerSymbol: String? = null,
+    val selectedInstrumentAvailable: Boolean = false,
+    val openPositionsForInstrument: Int = 0,
+    val pendingExecutionIntents: Int = 0,
+    val switchEligible: Boolean = false,
+    val switchBlockedReason: String? = null
 )
 
 data class BridgeConnectionCheckResult(
@@ -396,9 +425,24 @@ data class BacktestReport(
 sealed interface AiInsightState {
     data object Idle : AiInsightState
     data object Loading : AiInsightState
-    data class Streaming(val text: String) : AiInsightState
-    data class Success(val text: String, val generatedAtMs: Long) : AiInsightState
-    data class Error(val message: String) : AiInsightState
+    data class Retrying(
+        val attempt: Int,
+        val maxAttempts: Int,
+        val nextDelaySec: Int,
+        val remainingSec: Int,
+        val reason: String
+    ) : AiInsightState
+    data class Streaming(val text: String, val attempt: Int = 1) : AiInsightState
+    data class Success(
+        val text: String,
+        val generatedAtMs: Long,
+        val attemptsMade: Int = 1
+    ) : AiInsightState
+    data class Error(
+        val message: String,
+        val attemptsMade: Int = 1,
+        val isRetryableError: Boolean = false
+    ) : AiInsightState
 }
 
 enum class SignalStatus(val label: String) {
@@ -511,7 +555,10 @@ data class ScannedSignal(
     val updatedAtMs: Long = createdAtMs,
     val executionTicket: Long? = null,
     val executionIntentId: String? = null,
-    val executionError: String? = null
+    val executionError: String? = null,
+    val instrumentLockGeneration: Int = 1,
+    val archived: Boolean = false,
+    val invalidatedReason: String? = null
 )
 
 data class AegisAlert(

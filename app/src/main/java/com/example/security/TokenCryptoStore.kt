@@ -16,6 +16,7 @@ import androidx.datastore.preferences.core.intPreferencesKey
 import androidx.datastore.preferences.core.stringPreferencesKey
 import com.example.domain.model.ConnectionType
 import com.example.domain.model.RiskConfig
+import com.example.domain.model.normalizeSupportedInstrument
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.SupervisorJob
@@ -48,6 +49,7 @@ data class StoredConnectionConfig(
     val mt5Broker: String = "Deriv.com Limited",
     val mt5Server: String = "",
     val mt5Symbol: String = "XAUUSD",
+    val instrumentLockGeneration: Int = 1,
     val mt5LotSize: Double = 0.01,
     val chartScannerEnabled: Boolean = true,
     val autoShareSignalsEnabled: Boolean = false,
@@ -99,6 +101,7 @@ class TokenCryptoStore(context: Context) {
         private val KEY_MT5_BROKER = stringPreferencesKey("mt5_broker")
         private val KEY_MT5_SERVER = stringPreferencesKey("mt5_server")
         private val KEY_MT5_SYMBOL = stringPreferencesKey("mt5_symbol")
+        private val KEY_LOCK_GENERATION = intPreferencesKey("instrument_lock_generation")
         private val KEY_MT5_LOT_SIZE = doublePreferencesKey("mt5_lot_size")
         private val KEY_LEGACY_AUTO_EXECUTE = booleanPreferencesKey("auto_execute_enabled")
         private val KEY_LEGACY_ALLOW_LIVE_MT5 = booleanPreferencesKey("allow_live_mt5_auto_execute")
@@ -150,7 +153,8 @@ class TokenCryptoStore(context: Context) {
             mt5Login = prefs[KEY_MT5_LOGIN] ?: "",
             mt5Broker = normalizedBroker,
             mt5Server = normalizedServer,
-            mt5Symbol = prefs[KEY_MT5_SYMBOL] ?: "XAUUSD",
+            mt5Symbol = normalizeSupportedInstrument(prefs[KEY_MT5_SYMBOL]) ?: "XAUUSD",
+            instrumentLockGeneration = (prefs[KEY_LOCK_GENERATION] ?: 1).coerceAtLeast(1),
             mt5LotSize = prefs[KEY_MT5_LOT_SIZE] ?: 0.01,
             chartScannerEnabled = prefs[KEY_CHART_SCANNER] ?: true,
             autoShareSignalsEnabled = prefs[KEY_AUTO_SHARE_SIGNALS] ?: false,
@@ -214,7 +218,7 @@ class TokenCryptoStore(context: Context) {
             prefs[KEY_MT5_LOGIN] = login.trim()
             prefs[KEY_MT5_BROKER] = broker.trim().ifBlank { "Deriv.com Limited" }
             prefs[KEY_MT5_SERVER] = server.trim()
-            prefs[KEY_MT5_SYMBOL] = symbol.trim().ifBlank { "XAUUSD" }.uppercase()
+            prefs[KEY_MT5_SYMBOL] = normalizeSupportedInstrument(symbol) ?: "XAUUSD"
             prefs[KEY_MT5_LOT_SIZE] = lotSize.coerceIn(0.01, 50.0)
             prefs[KEY_BRIDGE_URL] = bridgeBaseUrl.trim().trimEnd('/')
             if (bridgeAuthToken.isNotBlank()) {
@@ -225,6 +229,14 @@ class TokenCryptoStore(context: Context) {
             prefs.remove(KEY_LEGACY_MT5_PASSWORD_ENC)
             prefs.remove(KEY_LEGACY_AUTO_EXECUTE)
             prefs.remove(KEY_LEGACY_ALLOW_LIVE_MT5)
+        }
+    }
+
+    suspend fun updateSelectedInstrument(instrument: String, lockGeneration: Int) {
+        val normalized = normalizeSupportedInstrument(instrument) ?: return
+        dataStore.edit { prefs ->
+            prefs[KEY_MT5_SYMBOL] = normalized
+            prefs[KEY_LOCK_GENERATION] = lockGeneration.coerceAtLeast(1)
         }
     }
 

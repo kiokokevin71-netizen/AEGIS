@@ -12,10 +12,15 @@ from typing import Any, Dict, List, Optional, Set, Tuple
 
 from fastapi import Depends, FastAPI, HTTPException, Query, WebSocket, WebSocketDisconnect, status
 
-from .config import BridgeSettings
+from .config import SUPPORTED_INSTRUMENTS, BridgeSettings, validate_single_instrument
 from .database import BridgeDatabase, normalize_signal_status
-from .mt5_adapter import SUPPORTED_INITIAL_SYMBOLS, MT5Gateway, RealMetaTrader5Gateway, SymbolSpecSnapshot
-from .risk_and_signals import SignalScanner, validate_order_safety, verify_broker_and_server
+from .mt5_adapter import MT5Gateway, RealMetaTrader5Gateway, SymbolSpecSnapshot
+from .risk_and_signals import (
+    SignalScanner,
+    is_symbol_locked_match,
+    validate_order_safety,
+    verify_broker_and_server,
+)
 from .schemas import (
     AccountResponse,
     AcknowledgeAlertRequest,
@@ -32,6 +37,9 @@ from .schemas import (
     ExecutionIntentItem,
     HealthResponse,
     HistoryDealItem,
+    InstrumentLockStatusResponse,
+    InstrumentSelectRequest,
+    InstrumentSwitchEligibility,
     OrderExecuteRequest,
     OrderExecuteResponse,
     OrderItem,
@@ -46,6 +54,7 @@ from .schemas import (
     QuoteResponse,
     ReconcileResponse,
     SignalDetailResponse,
+    SignalIngestRequest,
     SignalItem,
     SymbolSpecResponse,
     UnreadAlertCountResponse,
@@ -112,9 +121,16 @@ class BridgeRuntime:
         self.gateway = gateway
         self.db = db
         self.broadcaster = broadcaster or EventBroadcaster()
-        self.scanner = SignalScanner(settings)
+        lock_state = db.get_or_init_instrument_lock(settings.selected_instrument)
+        self.selected_instrument: str = validate_single_instrument(lock_state["selected_instrument"])
+        self.lock_generation: int = int(lock_state["lock_generation"] or 1)
+        self.scanner = SignalScanner(settings, lock_generation=self.lock_generation)
         # Seed persistent deduplication and duplicate-order cooldowns from SQLite across restarts
-        self.scanner.seed_seen_keys(db.get_known_signal_keys())
+        self.scanner.configure_lock(
+            self.selected_instrument,
+            self.lock_generation,
+            db.get_known_signal_keys(symbol=self.selected_instrument, lock_generation=self.lock_generation),
+        )
         self.started_at = time.time()
         # Execution always begins False until verify_broker_and_server + reconciliation pass on startup
         self.execution_enabled: bool = False
@@ -129,6 +145,258 @@ class BridgeRuntime:
         self._mt5_disconnect_episode: int = 0
         self._last_broker_verif_error: Optional[str] = None
         self._known_open_positions: Dict[int, str] = {}
+
+    def _selected_broker_symbol(self) -> Optional[str]:
+        cached = self._resolved_symbols.get(self.selected_instrument)
+        if cached:
+            return cached
+        try:
+            term = self.gateway.ensure_connected()
+            if not term.connected:
+                return None
+            resolved = self.gateway.resolve_symbol(self.selected_instrument)
+            if resolved:
+                self._resolved_symbols[self.selected_instrument] = resolved
+            return resolved
+        except Exception:
+            return None
+
+    @staticmethod
+    def _is_aegis_managed_position(pos: Any) -> bool:
+        magic = int(getattr(pos, "magic", 0) or 0)
+        comment = str(getattr(pos, "comment", "") or "").strip().upper()
+        return magic == 202611 or comment.startswith("AEGIS")
+
+    @staticmethod
+    def _is_aegis_pending_order(order: Any) -> bool:
+        comment = str(getattr(order, "comment", "") or "").strip().upper()
+        return comment.startswith("AEGIS")
+
+    def _is_signal_active_for_lock(self, signal_dict: Optional[Dict[str, Any]]) -> bool:
+        if not signal_dict:
+            return False
+        sig_sym = str(signal_dict.get("symbol") or "").strip().upper()
+        sig_gen = int(signal_dict.get("instrument_lock_generation") or signal_dict.get("lock_version") or 1)
+        if signal_dict.get("archived"):
+            return False
+        return sig_sym == self.selected_instrument and sig_gen == self.lock_generation
+
+    def publish_signal(self, signal_dict: Optional[Dict[str, Any]]) -> None:
+        if self._is_signal_active_for_lock(signal_dict):
+            self.broadcaster.publish("signal", signal_dict)
+
+    def handle_mt5_disconnected(self, err_msg: Optional[str] = None, now_epoch: Optional[int] = None) -> None:
+        now = now_epoch if now_epoch is not None else int(time.time())
+        prev_connected = self._last_mt5_connected
+        if prev_connected is not False:
+            self._mt5_disconnect_episode += 1
+            self.emit_alert(
+                category=AlertCategory.CRITICAL.value,
+                severity=AlertSeverity.CRITICAL.value,
+                source="mt5_terminal",
+                symbol=self.selected_instrument,
+                message=err_msg or "MT5 terminal disconnected; scanning and automated execution paused.",
+                dedup_key=f"mt5_disconnected:{int(self.started_at)}:{self._mt5_disconnect_episode}",
+                now_epoch=now,
+            )
+        self._last_mt5_connected = False
+        if self.execution_enabled:
+            self.execution_enabled = False
+            self.db.log_connection_event(
+                "EXECUTION_AUTO_DISABLED",
+                "WARNING",
+                "MT5 connection lost; execution automatically disabled for safety.",
+            )
+        if self.scanning_enabled:
+            self.scanning_enabled = False
+            self.db.log_connection_event(
+                "SCANNER_PAUSED",
+                "WARNING",
+                "MT5 connection lost; scanning automatically paused for safety.",
+            )
+
+    def evaluate_switch_eligibility(self, check_broker_specs: bool = True) -> InstrumentSwitchEligibility:
+        blocked: List[str] = []
+        term = self.gateway.ensure_connected()
+        mt5_ok = bool(term.connected)
+        broker_sym: Optional[str] = self._resolved_symbols.get(self.selected_instrument)
+        available = False
+        open_pos_count = 0
+        pending_intents_count = 0
+        unresolved_list = self.db.get_unresolved_intents()
+        unresolved_count = len(unresolved_list)
+
+        if not mt5_ok:
+            blocked.append("MT5 terminal is disconnected; cannot verify open positions or instrument availability.")
+        else:
+            resolved = self.gateway.resolve_symbol(self.selected_instrument)
+            if resolved:
+                broker_sym = resolved
+                self._resolved_symbols[self.selected_instrument] = resolved
+            if check_broker_specs:
+                specs = self._collect_specs()
+                spec = specs.get(self.selected_instrument) or (specs.get(broker_sym.upper()) if broker_sym else None)
+                available = bool(resolved and spec is not None and spec.available and spec.trade_mode != "DISABLED")
+            else:
+                available = bool(resolved)
+
+            positions = self.gateway.get_positions()
+            aegis_positions = [
+                p
+                for p in positions
+                if self._is_aegis_managed_position(p)
+                and is_symbol_locked_match(p.symbol, self.selected_instrument, broker_sym)
+            ]
+            open_pos_count = len(aegis_positions)
+            if open_pos_count > 0:
+                blocked.append(
+                    f"{open_pos_count} open AEGIS position(s) on {self.selected_instrument} must be closed before switching."
+                )
+
+            pending_orders = self.gateway.get_pending_orders()
+            aegis_pending = [
+                o
+                for o in pending_orders
+                if self._is_aegis_pending_order(o)
+                and is_symbol_locked_match(o.symbol, self.selected_instrument, broker_sym)
+            ]
+            pending_intents_count = unresolved_count + len(aegis_pending)
+            if len(aegis_pending) > 0:
+                blocked.append(
+                    f"{len(aegis_pending)} pending AEGIS order(s) on {self.selected_instrument} remain active."
+                )
+        if not mt5_ok:
+            pending_intents_count = unresolved_count
+        if unresolved_count > 0:
+            blocked.append(
+                f"{unresolved_count} unresolved/ambiguous execution intent(s) awaiting reconciliation."
+            )
+
+        return InstrumentSwitchEligibility(
+            eligible=len(blocked) == 0,
+            selected_instrument=self.selected_instrument,
+            lock_generation=self.lock_generation,
+            mt5_connected=mt5_ok,
+            selected_instrument_available=available,
+            selected_broker_symbol=broker_sym,
+            open_positions_for_instrument=open_pos_count,
+            pending_execution_intents=pending_intents_count,
+            unresolved_orders_count=unresolved_count,
+            blocked_reasons=blocked,
+        )
+
+    def get_instrument_status(self, message: Optional[str] = None) -> InstrumentLockStatusResponse:
+        elig = self.evaluate_switch_eligibility()
+        return InstrumentLockStatusResponse(
+            selected_instrument=self.selected_instrument,
+            supported_instruments=list(SUPPORTED_INSTRUMENTS),
+            hard_lock_enforced=True,
+            instrument_lock_generation=self.lock_generation,
+            selected_broker_symbol=elig.selected_broker_symbol,
+            selected_instrument_available=elig.selected_instrument_available,
+            scanning_enabled=self.scanning_enabled,
+            execution_enabled=self.execution_enabled,
+            open_positions_for_instrument=elig.open_positions_for_instrument,
+            pending_execution_intents=elig.pending_execution_intents,
+            ambiguous_orders_count=elig.unresolved_orders_count,
+            switch_eligible=elig.eligible,
+            switch_blocked_reason="; ".join(elig.blocked_reasons) if elig.blocked_reasons else None,
+            message=message,
+            timestamp_epoch=int(time.time()),
+        )
+
+    def select_instrument(self, raw_instrument: str) -> InstrumentLockStatusResponse:
+        try:
+            target = validate_single_instrument(raw_instrument)
+        except ValueError as exc:
+            raise HTTPException(status_code=status.HTTP_400_BAD_REQUEST, detail=str(exc)) from exc
+
+        with self._exec_lock:
+            term = self.gateway.ensure_connected()
+            if not term.connected:
+                raise HTTPException(
+                    status_code=status.HTTP_503_SERVICE_UNAVAILABLE,
+                    detail="Cannot switch instrument while MT5 terminal is disconnected.",
+                )
+
+            if target == self.selected_instrument:
+                resolved_cur = self.gateway.resolve_symbol(target)
+                if not resolved_cur:
+                    raise HTTPException(
+                        status_code=status.HTTP_400_BAD_REQUEST,
+                        detail=f"Selected instrument '{target}' is unavailable on connected MT5 terminal.",
+                    )
+                self._resolved_symbols[target] = resolved_cur
+                return self.get_instrument_status(message=f"Instrument remains hard-locked to {target}.")
+
+            self.reconcile_unresolved_intents()
+            elig = self.evaluate_switch_eligibility()
+            if not elig.eligible:
+                reason = "; ".join(elig.blocked_reasons)
+                self.db.log_connection_event("INSTRUMENT_SWITCH_REJECTED", "WARNING", f"Target={target}: {reason}")
+                self.emit_alert(
+                    category=AlertCategory.WARNING.value,
+                    severity=AlertSeverity.WARNING.value,
+                    source="instrument_lock",
+                    symbol=self.selected_instrument,
+                    message=f"Instrument switch to {target} rejected: {reason}",
+                    dedup_key=f"switch_rejected:{self.selected_instrument}:{target}:{int(time.time() // 5)}",
+                )
+                raise HTTPException(status_code=status.HTTP_409_CONFLICT, detail=reason)
+
+            # Verify target instrument specifications BEFORE committing switch
+            new_broker_sym = self.gateway.resolve_symbol(target)
+            new_quote = self.gateway.get_quote(target) if new_broker_sym else None
+            if (
+                not new_broker_sym
+                or new_quote is None
+                or not new_quote.spec.available
+                or new_quote.spec.trade_mode == "DISABLED"
+            ):
+                err = (
+                    f"Cannot switch to '{target}': symbol or tradable MT5 specifications are unavailable "
+                    f"(strict hard lock never falls back to another instrument)."
+                )
+                self.db.log_connection_event("INSTRUMENT_SWITCH_REJECTED", "WARNING", err)
+                raise HTTPException(status_code=status.HTTP_400_BAD_REQUEST, detail=err)
+
+            prev_sym = self.selected_instrument
+            prev_gen = self.lock_generation
+            new_gen = prev_gen + 1
+            now = int(time.time())
+            switch_reason = f"Instrument hard lock switched from {prev_sym} to {target} (gen {new_gen})"
+
+            self.db.invalidate_and_archive_signals_for_switch(
+                previous_symbol=prev_sym,
+                previous_generation=prev_gen,
+                reason=switch_reason,
+                now_epoch=now,
+            )
+            self.db.set_instrument_lock(target, new_gen, switch_reason, now_epoch=now)
+
+            self.selected_instrument = target
+            self.lock_generation = new_gen
+            self._resolved_symbols[target] = new_broker_sym
+            self.last_execution_error = None
+            self.scanner.configure_lock(
+                target,
+                new_gen,
+                self.db.get_known_signal_keys(symbol=target, lock_generation=new_gen),
+            )
+
+            self.db.log_connection_event("INSTRUMENT_SWITCHED", "INFO", switch_reason)
+            self.emit_alert(
+                category=AlertCategory.INFO.value,
+                severity=AlertSeverity.INFO.value,
+                source="instrument_lock",
+                symbol=target,
+                message=f"Active instrument switched to {target} ({new_broker_sym}, lock generation {new_gen}).",
+                dedup_key=f"instrument_switched:{target}:{new_gen}",
+                now_epoch=now,
+            )
+            resp = self.get_instrument_status(message=switch_reason)
+            self.broadcaster.publish("instrument_changed", resp.model_dump())
+            return resp
 
     def try_auto_enable_demo_execution(self, reason: str = "startup") -> bool:
         """Arm DEMO_ONLY execution automatically when configured and strict safety verification passes."""
@@ -179,13 +447,14 @@ class BridgeRuntime:
             self.db.log_connection_event(
                 "DEMO_EXECUTION_AUTHORIZED",
                 "INFO",
-                f"DEMO_ONLY execution auto-enabled on {reason} for {acc.company} ({acc.server}) #{acc.login}.",
+                f"DEMO_ONLY execution auto-enabled on {reason} for {acc.company} ({acc.server}) #{acc.login} [{self.selected_instrument}].",
             )
             self.emit_alert(
                 category=AlertCategory.INFO.value,
                 severity=AlertSeverity.INFO.value,
                 source="execution_control",
-                message=f"DEMO execution auto-enabled on {reason} for {acc.company} ({acc.server}) #{acc.login}.",
+                symbol=self.selected_instrument,
+                message=f"DEMO execution auto-enabled on {reason} for {acc.company} ({acc.server}) #{acc.login} [{self.selected_instrument}].",
                 dedup_key=f"demo_exec_auto_{reason}:{int(self.started_at)}",
             )
             return True
@@ -202,6 +471,10 @@ class BridgeRuntime:
         ticket: Optional[int] = None,
         now_epoch: Optional[int] = None,
     ) -> Optional[Dict[str, Any]]:
+        if symbol is not None:
+            broker_sym = self._resolved_symbols.get(self.selected_instrument)
+            if not is_symbol_locked_match(symbol, self.selected_instrument, broker_sym):
+                return None
         alert = self.db.create_alert_if_new(
             category=category,
             severity=severity,
@@ -264,24 +537,7 @@ class BridgeRuntime:
         prev_connected = self._last_mt5_connected
 
         if not term.connected:
-            if prev_connected is not False:
-                self._mt5_disconnect_episode += 1
-                self.emit_alert(
-                    category=AlertCategory.CRITICAL.value,
-                    severity=AlertSeverity.CRITICAL.value,
-                    source="mt5_terminal",
-                    message=term.last_error or "MT5 terminal disconnected; automated execution disabled.",
-                    dedup_key=f"mt5_disconnected:{int(self.started_at)}:{self._mt5_disconnect_episode}",
-                    now_epoch=now,
-                )
-            self._last_mt5_connected = False
-            if self.execution_enabled:
-                self.execution_enabled = False
-                self.db.log_connection_event(
-                    "EXECUTION_AUTO_DISABLED",
-                    "WARNING",
-                    "MT5 connection lost; execution automatically disabled for safety.",
-                )
+            self.handle_mt5_disconnected(term.last_error, now_epoch=now)
             return
 
         if prev_connected is False:
@@ -495,8 +751,7 @@ class BridgeRuntime:
                         updated_sig = self.db.update_signal_status(
                             sig_id, "EXECUTED", intent_id=intent_id, ticket=matched_pos.ticket, now_epoch=now
                         )
-                        if updated_sig:
-                            self.broadcaster.publish("signal", updated_sig)
+                        self.publish_signal(updated_sig)
                     self.emit_alert(
                         category=AlertCategory.TRADE.value,
                         severity=AlertSeverity.INFO.value,
@@ -543,8 +798,7 @@ class BridgeRuntime:
                         updated_sig = self.db.update_signal_status(
                             sig_id, "EXECUTED", intent_id=intent_id, ticket=matched_deal.order_id, now_epoch=now
                         )
-                        if updated_sig:
-                            self.broadcaster.publish("signal", updated_sig)
+                        self.publish_signal(updated_sig)
                     self.emit_alert(
                         category=AlertCategory.TRADE.value,
                         severity=AlertSeverity.INFO.value,
@@ -576,8 +830,7 @@ class BridgeRuntime:
                         updated_sig = self.db.update_signal_status(
                             sig_id, "QUEUED", intent_id=intent_id, ticket=matched_order.ticket, now_epoch=now
                         )
-                        if updated_sig:
-                            self.broadcaster.publish("signal", updated_sig)
+                        self.publish_signal(updated_sig)
                     self.last_execution_error = None
                     resolved_ids.append(intent_id)
                 elif (now - created_epoch) >= self.settings.reconcile_grace_sec:
@@ -596,8 +849,7 @@ class BridgeRuntime:
                             error="Ambiguous order did not appear on MT5 within grace window",
                             now_epoch=now,
                         )
-                        if updated_sig:
-                            self.broadcaster.publish("signal", updated_sig)
+                        self.publish_signal(updated_sig)
                     self.emit_alert(
                         category=AlertCategory.WARNING.value,
                         severity=AlertSeverity.WARNING.value,
@@ -633,12 +885,14 @@ class BridgeRuntime:
         now = int(time.time())
         expired_rows = self.db.expire_stale_signals(now_epoch=now)
         for row in expired_rows:
-            self.broadcaster.publish("signal", row)
+            self.publish_signal(row)
 
         term = self.gateway.ensure_connected()
         if not term.connected:
+            self.handle_mt5_disconnected(term.last_error, now_epoch=now)
             return new_signals
 
+        sym = self.selected_instrument
         acc = self.gateway.get_account()
         daily_start_eq, peak_eq = self._sync_account_equity(acc, now)
         positions = self.gateway.get_positions()
@@ -646,83 +900,110 @@ class BridgeRuntime:
         unresolved = self.db.get_unresolved_intents()
         bucket = now // 300
 
-        for sym in SUPPORTED_INITIAL_SYMBOLS:
-            quote = self.gateway.get_quote(sym)
-            if quote is None:
-                continue
-            self._resolved_symbols[sym] = quote.broker_symbol
+        # Single-Instrument Hard Lock: monitor and scan ONLY self.selected_instrument.
+        resolved = self.gateway.resolve_symbol(sym)
+        quote = self.gateway.get_quote(sym) if resolved else None
+        if (
+            not resolved
+            or quote is None
+            or not quote.spec.available
+            or quote.spec.trade_mode == "DISABLED"
+        ):
+            err_msg = (
+                f"Selected instrument '{sym}' cannot be retrieved or is disabled on MT5; "
+                "scanning paused (hard lock preserved; auto-switch disabled)."
+            )
+            self.scanning_enabled = False
+            self.last_execution_error = err_msg
+            self.db.log_connection_event("SCANNER_PAUSED", "CRITICAL", err_msg)
+            self.emit_alert(
+                category=AlertCategory.CRITICAL.value,
+                severity=AlertSeverity.CRITICAL.value,
+                source="scanner",
+                symbol=sym,
+                message=err_msg,
+                dedup_key=f"symbol_unavailable:{sym}:{bucket}",
+                now_epoch=now,
+            )
+            return new_signals
 
-            quote_age = max(0, now - quote.tick_epoch)
-            if quote_age > self.settings.max_quote_age_sec:
-                self.emit_alert(
-                    category=AlertCategory.WARNING.value,
-                    severity=AlertSeverity.WARNING.value,
-                    source="market_feed",
-                    symbol=sym,
-                    message=f"Stale MT5 quote on {sym}: {quote_age}s old (limit {self.settings.max_quote_age_sec}s).",
-                    dedup_key=f"stale_quote:{sym}:{bucket}",
+        self._resolved_symbols[sym] = quote.broker_symbol
+
+        quote_age = max(0, now - quote.tick_epoch)
+        if quote_age > self.settings.max_quote_age_sec:
+            self.emit_alert(
+                category=AlertCategory.WARNING.value,
+                severity=AlertSeverity.WARNING.value,
+                source="market_feed",
+                symbol=sym,
+                message=f"Stale MT5 quote on {sym}: {quote_age}s old (limit {self.settings.max_quote_age_sec}s).",
+                dedup_key=f"stale_quote:{sym}:{bucket}",
+                now_epoch=now,
+            )
+        if quote.spread_points > self.settings.max_spread_points:
+            self.emit_alert(
+                category=AlertCategory.WARNING.value,
+                severity=AlertSeverity.WARNING.value,
+                source="market_feed",
+                symbol=sym,
+                message=(
+                    f"High spread on {sym}: {quote.spread_points:.1f} pts > "
+                    f"{self.settings.max_spread_points:.1f} pts limit."
+                ),
+                dedup_key=f"high_spread:{sym}:{bucket}",
+                now_epoch=now,
+            )
+
+        candles = self.gateway.get_candles(quote.broker_symbol, "M1", 120)
+        sig = self.scanner.scan_symbol(quote, candles, timeframe="M1", now_epoch=now)
+        if sig is not None:
+            sig_dict = sig.model_dump()
+            if self.db.save_signal(sig_dict):
+                req = OrderValidationRequest(
+                    symbol=sig.symbol,
+                    direction=sig.direction,
+                    volume=self.settings.default_lot_size,
+                    stop_loss=sig.stop_loss,
+                    take_profit=sig.take_profit,
+                    signal_id=sig.signal_id,
+                    comment=f"AEGIS_{sig.timeframe}",
+                )
+                validation = validate_order_safety(
+                    req=req,
+                    account=acc,
+                    quote=quote,
+                    positions=positions,
+                    settings=self.settings,
+                    execution_enabled=self.execution_enabled,
+                    recent_orders=self.recent_orders,
+                    now_epoch=now,
+                    require_execution_enabled=False,
+                    daily_start_equity=daily_start_eq,
+                    peak_equity=peak_eq,
+                    specs_by_symbol=specs,
+                    signal_record=sig_dict,
+                    unresolved_intents=unresolved,
+                    selected_instrument=sym,
+                    lock_generation=self.lock_generation,
+                    selected_broker_symbol=quote.broker_symbol,
+                )
+                target_status = "VALIDATED" if validation.valid else "REJECTED"
+                rejection_text = "; ".join(validation.reasons) if not validation.valid else None
+                updated_row = self.db.update_signal_validation(
+                    signal_id=sig.signal_id,
+                    validation_passed=validation.valid,
+                    validation_reasons=validation.reasons,
+                    status=target_status,
+                    rejection_reason=rejection_text,
                     now_epoch=now,
                 )
-            if quote.spread_points > self.settings.max_spread_points:
-                self.emit_alert(
-                    category=AlertCategory.WARNING.value,
-                    severity=AlertSeverity.WARNING.value,
-                    source="market_feed",
-                    symbol=sym,
-                    message=(
-                        f"High spread on {sym}: {quote.spread_points:.1f} pts > "
-                        f"{self.settings.max_spread_points:.1f} pts limit."
-                    ),
-                    dedup_key=f"high_spread:{sym}:{bucket}",
-                    now_epoch=now,
-                )
-
-            candles = self.gateway.get_candles(quote.broker_symbol, "M1", 120)
-            sig = self.scanner.scan_symbol(quote, candles, timeframe="M1", now_epoch=now)
-            if sig is not None:
-                if self.db.save_signal(sig.model_dump()):
-                    req = OrderValidationRequest(
-                        symbol=sig.symbol,
-                        direction=sig.direction,
-                        volume=self.settings.default_lot_size,
-                        stop_loss=sig.stop_loss,
-                        take_profit=sig.take_profit,
-                        signal_id=sig.signal_id,
-                        comment=f"AEGIS_{sig.timeframe}",
-                    )
-                    validation = validate_order_safety(
-                        req=req,
-                        account=acc,
-                        quote=quote,
-                        positions=positions,
-                        settings=self.settings,
-                        execution_enabled=self.execution_enabled,
-                        recent_orders=self.recent_orders,
-                        now_epoch=now,
-                        require_execution_enabled=False,
-                        daily_start_equity=daily_start_eq,
-                        peak_equity=peak_eq,
-                        specs_by_symbol=specs,
-                        signal_record=sig.model_dump(),
-                        unresolved_intents=unresolved,
-                    )
-                    target_status = "VALIDATED" if validation.valid else "REJECTED"
-                    rejection_text = "; ".join(validation.reasons) if not validation.valid else None
-                    updated_row = self.db.update_signal_validation(
-                        signal_id=sig.signal_id,
-                        validation_passed=validation.valid,
-                        validation_reasons=validation.reasons,
-                        status=target_status,
-                        rejection_reason=rejection_text,
-                        now_epoch=now,
-                    )
-                    if updated_row is not None:
-                        sig_out = SignalItem(**{k: updated_row[k] for k in SignalItem.model_fields if k in updated_row})
-                        new_signals.append(sig_out)
-                        self.broadcaster.publish("signal", updated_row)
-                    else:
-                        new_signals.append(sig)
-                        self.broadcaster.publish("signal", sig.model_dump())
+                if updated_row is not None:
+                    sig_out = SignalItem(**{k: updated_row[k] for k in SignalItem.model_fields if k in updated_row})
+                    new_signals.append(sig_out)
+                    self.publish_signal(updated_row)
+                else:
+                    new_signals.append(sig)
+                    self.publish_signal(sig_dict)
         return new_signals
 
     def execute_order_sync(
@@ -734,6 +1015,78 @@ class BridgeRuntime:
         with self._exec_lock:
             now = int(time.time())
             self.db.expire_stale_signals(now_epoch=now)
+
+            # Hard Lock boundary BEFORE reconciliation/claiming/MT5 adapter:
+            locked_sym = self.selected_instrument
+            locked_broker = self._selected_broker_symbol()
+            if not is_symbol_locked_match(req.symbol, locked_sym, locked_broker):
+                msg = (
+                    f"Instrument hard lock rejected order for '{req.symbol}': "
+                    f"active instrument is '{locked_sym}' (no fallback allowed)."
+                )
+                self.last_execution_error = msg
+                self.db.log_execution_audit(
+                    symbol=req.symbol,
+                    direction=req.direction,
+                    volume=req.volume,
+                    requested_sl=req.stop_loss,
+                    requested_tp=req.take_profit,
+                    executed=False,
+                    retcode=403,
+                    ticket=None,
+                    filled_price=None,
+                    message=msg,
+                    timestamp_epoch=now,
+                )
+                self.db.log_connection_event("INSTRUMENT_LOCK_VIOLATION", "WARNING", msg)
+                raise HTTPException(status_code=status.HTTP_403_FORBIDDEN, detail=msg)
+
+            if req.signal_id:
+                existing_sig = pre_claimed_signal or self.db.get_signal(req.signal_id)
+                if existing_sig is not None:
+                    sig_sym = str(existing_sig.get("symbol") or "").strip().upper()
+                    sig_gen = int(existing_sig.get("instrument_lock_generation") or existing_sig.get("lock_version") or 1)
+                    if sig_sym != locked_sym:
+                        msg = (
+                            f"Instrument hard lock rejected signal '{req.signal_id}' for '{sig_sym}': "
+                            f"active locked instrument is '{locked_sym}'."
+                        )
+                        self.last_execution_error = msg
+                        self.db.log_execution_audit(
+                            symbol=req.symbol,
+                            direction=req.direction,
+                            volume=req.volume,
+                            requested_sl=req.stop_loss,
+                            requested_tp=req.take_profit,
+                            executed=False,
+                            retcode=403,
+                            ticket=None,
+                            filled_price=None,
+                            message=msg,
+                            timestamp_epoch=now,
+                        )
+                        raise HTTPException(status_code=status.HTTP_403_FORBIDDEN, detail=msg)
+                    if existing_sig.get("archived") or sig_gen != self.lock_generation:
+                        msg = (
+                            f"Stale signal '{req.signal_id}' (lock generation {sig_gen}, archived={bool(existing_sig.get('archived'))}) "
+                            f"rejected after switch (active generation={self.lock_generation})."
+                        )
+                        self.last_execution_error = msg
+                        self.db.log_execution_audit(
+                            symbol=req.symbol,
+                            direction=req.direction,
+                            volume=req.volume,
+                            requested_sl=req.stop_loss,
+                            requested_tp=req.take_profit,
+                            executed=False,
+                            retcode=403,
+                            ticket=None,
+                            filled_price=None,
+                            message=msg,
+                            timestamp_epoch=now,
+                        )
+                        raise HTTPException(status_code=status.HTTP_403_FORBIDDEN, detail=msg)
+
             # Refresh reconciliation state before permitting any new execution
             reconcile_summary = self.reconcile_unresolved_intents(now_epoch=now)
             if reconcile_summary.remaining_ambiguous > 0:
@@ -746,11 +1099,12 @@ class BridgeRuntime:
 
             term = self.gateway.ensure_connected()
             if not term.connected:
+                self.handle_mt5_disconnected(term.last_error, now_epoch=now)
                 raise HTTPException(status_code=503, detail=term.last_error or "MT5 terminal unavailable")
 
             acc = self.gateway.get_account()
             daily_start_eq, peak_eq = self._sync_account_equity(acc, now)
-            q = self.gateway.get_quote(req.symbol)
+            q = self.gateway.get_quote(locked_sym)
             pos = self.gateway.get_positions()
             specs = self._collect_specs()
 
@@ -763,8 +1117,7 @@ class BridgeRuntime:
                         detail=f"Signal '{req.signal_id}' was not found on the bridge.",
                     )
                 if claim_status == "EXPIRED":
-                    if row is not None:
-                        self.broadcaster.publish("signal", row)
+                    self.publish_signal(row)
                     raise HTTPException(
                         status_code=status.HTTP_409_CONFLICT,
                         detail=f"Signal '{req.signal_id}' expired before execution.",
@@ -775,7 +1128,7 @@ class BridgeRuntime:
                         detail=f"Signal '{req.signal_id}' already processed (status={claim_status}).",
                     )
                 claimed_row = row
-                self.broadcaster.publish("signal", claimed_row)
+                self.publish_signal(claimed_row)
 
             validation = validate_order_safety(
                 req=req,
@@ -792,6 +1145,9 @@ class BridgeRuntime:
                 specs_by_symbol=specs,
                 signal_record=claimed_row,
                 unresolved_intents=self.db.get_unresolved_intents(),
+                selected_instrument=locked_sym,
+                lock_generation=self.lock_generation,
+                selected_broker_symbol=q.broker_symbol if q else locked_broker,
             )
             if not validation.valid or q is None or validation.estimated_entry is None:
                 msg = "; ".join(validation.reasons)
@@ -805,7 +1161,7 @@ class BridgeRuntime:
                         now_epoch=now,
                     )
                     if updated_sig is not None:
-                        self.broadcaster.publish("signal", updated_sig)
+                        self.publish_signal(updated_sig)
                 self.db.log_execution_audit(
                     symbol=req.symbol,
                     direction=req.direction,
@@ -876,7 +1232,7 @@ class BridgeRuntime:
                         now_epoch=now,
                     )
                     if updated_sig is not None:
-                        self.broadcaster.publish("signal", updated_sig)
+                        self.publish_signal(updated_sig)
                 self.emit_alert(
                     category=AlertCategory.CRITICAL.value,
                     severity=AlertSeverity.CRITICAL.value,
@@ -914,7 +1270,7 @@ class BridgeRuntime:
                         now_epoch=done_ts,
                     )
                     if updated_sig is not None:
-                        self.broadcaster.publish("signal", updated_sig)
+                        self.publish_signal(updated_sig)
                 self.emit_alert(
                     category=AlertCategory.TRADE.value,
                     severity=AlertSeverity.INFO.value,
@@ -953,7 +1309,7 @@ class BridgeRuntime:
                         now_epoch=done_ts,
                     )
                     if updated_sig is not None:
-                        self.broadcaster.publish("signal", updated_sig)
+                        self.publish_signal(updated_sig)
                 self.emit_alert(
                     category=AlertCategory.CRITICAL.value,
                     severity=AlertSeverity.CRITICAL.value,
@@ -1024,7 +1380,7 @@ class BridgeRuntime:
                         now_epoch=done_ts,
                     )
                     if updated_sig is not None:
-                        self.broadcaster.publish("signal", updated_sig)
+                        self.publish_signal(updated_sig)
                 self.emit_alert(
                     category=AlertCategory.WARNING.value,
                     severity=AlertSeverity.WARNING.value,
@@ -1071,15 +1427,23 @@ class BridgeRuntime:
             )
 
     def auto_execute_claimed_signals_once(self) -> None:
-        """Authoritative bridge-side auto-execution when DEMO_ONLY execution is explicitly enabled."""
+        """Authoritative 14-step bridge auto-execution under DEMO_ONLY & Single-Instrument Hard Lock."""
         if not (self.execution_enabled and self.scanning_enabled and self.settings.auto_execute_signals):
             return
+        if self.settings.operating_mode != "DEMO_ONLY":
+            self.execution_enabled = False
+            return
+
+        # Step 1: Verify MT5 connection
         term = self.gateway.ensure_connected()
         if not term.connected:
+            self.handle_mt5_disconnected(term.last_error)
             return
         acc = self.gateway.get_account()
         if acc is None:
             return
+
+        # Steps 2-4: Verify broker identity, server identity, and demo-account status
         b_ok, s_ok, d_ok, reasons = verify_broker_and_server(acc, self.settings)
         if not (b_ok and s_ok and d_ok) or reasons:
             self.execution_enabled = False
@@ -1090,13 +1454,31 @@ class BridgeRuntime:
             )
             return
 
+        # Steps 5-6: Verify selected instrument and its MT5 specifications
+        if self.selected_instrument not in SUPPORTED_INSTRUMENTS:
+            return
+        quote = self.gateway.get_quote(self.selected_instrument)
+        if quote is None or not quote.spec.available or quote.spec.trade_mode == "DISABLED":
+            return
+        self._resolved_symbols[self.selected_instrument] = quote.broker_symbol
+
+        # Step 11: Reconcile outstanding execution intents
         now = int(time.time())
         reconcile_res = self.reconcile_unresolved_intents(now_epoch=now)
         if reconcile_res.remaining_ambiguous > 0:
             return
 
-        recent = self.db.get_recent_signals(limit=10)
+        # Steps 7-10 & 12-14: Inspect only active locked-instrument signals from current generation
+        recent, _ = self.db.list_signals(
+            symbol=self.selected_instrument,
+            lock_generation=self.lock_generation,
+            include_archived=False,
+            limit=10,
+            offset=0,
+        )
         for sig in recent:
+            if not self._is_signal_active_for_lock(sig):
+                continue
             if normalize_signal_status(sig.get("status") or sig.get("execution_status")) not in ("DETECTED", "VALIDATED"):
                 continue
             claim_status, claimed = self.db.claim_signal(str(sig["signal_id"]), "bridge_auto_executor", now_epoch=now)
@@ -1231,6 +1613,7 @@ def create_app(
         now = int(time.time())
         term = runtime.gateway.ensure_connected()
         if not term.connected:
+            runtime.handle_mt5_disconnected(term.last_error, now_epoch=now)
             return term, None, False, False, False, [term.last_error or "MT5 terminal unavailable"], None, None, now
         acc = runtime.gateway.get_account()
         if acc is None:
@@ -1245,8 +1628,13 @@ def create_app(
 
     @app.get("/health", response_model=HealthResponse)
     async def get_health() -> HealthResponse:
-        term, acc, b_ok, s_ok, d_ok, reasons = await asyncio.wait_for(
-            asyncio.to_thread(_account_and_verification),
+        def _build():
+            term, acc, b_ok, s_ok, d_ok, reasons = _account_and_verification()
+            elig = runtime.evaluate_switch_eligibility(check_broker_specs=True)
+            return term, acc, b_ok, s_ok, d_ok, reasons, elig
+
+        term, acc, b_ok, s_ok, d_ok, reasons, elig = await asyncio.wait_for(
+            asyncio.to_thread(_build),
             timeout=runtime.settings.order_timeout_sec,
         )
         verified = bool(acc is not None and b_ok and s_ok and d_ok and not reasons)
@@ -1265,12 +1653,27 @@ def create_app(
             state_label=state_label,
             last_error=term.last_error or (reasons[0] if reasons else None),
             timestamp_epoch=int(time.time()),
+            selected_instrument=runtime.selected_instrument,
+            supported_instruments=list(SUPPORTED_INSTRUMENTS),
+            hard_lock_enforced=True,
+            instrument_lock_generation=runtime.lock_generation,
+            selected_broker_symbol=elig.selected_broker_symbol,
+            selected_instrument_available=elig.selected_instrument_available,
+            open_positions_for_instrument=elig.open_positions_for_instrument,
+            pending_execution_intents=elig.pending_execution_intents,
+            switch_eligible=elig.eligible,
+            switch_blocked_reason="; ".join(elig.blocked_reasons) if elig.blocked_reasons else None,
         )
 
     @app.get("/diagnostics", response_model=DiagnosticsResponse, dependencies=[Depends(verify_bearer_token)])
     async def get_diagnostics() -> DiagnosticsResponse:
-        term, acc, b_ok, s_ok, d_ok, reasons = await asyncio.wait_for(
-            asyncio.to_thread(_account_and_verification),
+        def _build():
+            term, acc, b_ok, s_ok, d_ok, reasons = _account_and_verification()
+            elig = runtime.evaluate_switch_eligibility(check_broker_specs=True)
+            return term, acc, b_ok, s_ok, d_ok, reasons, elig
+
+        term, acc, b_ok, s_ok, d_ok, reasons, elig = await asyncio.wait_for(
+            asyncio.to_thread(_build),
             timeout=runtime.settings.order_timeout_sec,
         )
         return DiagnosticsResponse(
@@ -1292,15 +1695,44 @@ def create_app(
             demo_verified=d_ok,
             scanning_enabled=runtime.scanning_enabled,
             execution_enabled=runtime.execution_enabled,
+            selected_instrument=runtime.selected_instrument,
+            supported_instruments=list(SUPPORTED_INSTRUMENTS),
+            hard_lock_enforced=True,
+            instrument_lock_generation=runtime.lock_generation,
+            selected_broker_symbol=elig.selected_broker_symbol,
+            selected_instrument_available=elig.selected_instrument_available,
+            open_positions_for_instrument=elig.open_positions_for_instrument,
+            pending_execution_intents=elig.pending_execution_intents,
+            switch_eligible=elig.eligible,
+            switch_blocked_reason="; ".join(elig.blocked_reasons) if elig.blocked_reasons else None,
             resolved_symbols=dict(runtime._resolved_symbols),
             uptime_sec=round(time.time() - runtime.started_at, 2),
             last_error=term.last_error or (reasons[0] if reasons else None),
         )
 
+    @app.get("/instrument", response_model=InstrumentLockStatusResponse, dependencies=[Depends(verify_bearer_token)])
+    async def get_instrument_lock() -> InstrumentLockStatusResponse:
+        return await asyncio.wait_for(
+            asyncio.to_thread(runtime.get_instrument_status),
+            timeout=runtime.settings.order_timeout_sec,
+        )
+
+    @app.post("/instrument/select", response_model=InstrumentLockStatusResponse, dependencies=[Depends(verify_bearer_token)])
+    async def post_select_instrument(req: InstrumentSelectRequest) -> InstrumentLockStatusResponse:
+        return await asyncio.wait_for(
+            asyncio.to_thread(runtime.select_instrument, req.instrument),
+            timeout=runtime.settings.order_timeout_sec,
+        )
+
     @app.get("/account", response_model=AccountResponse, dependencies=[Depends(verify_bearer_token)])
     async def get_account() -> AccountResponse:
-        term, acc, b_ok, s_ok, d_ok, reasons, daily_start_eq, peak_eq, now = await asyncio.wait_for(
-            asyncio.to_thread(_account_and_verification_with_equity),
+        def _build():
+            res = _account_and_verification_with_equity()
+            elig = runtime.evaluate_switch_eligibility(check_broker_specs=True)
+            return res, elig
+
+        (term, acc, b_ok, s_ok, d_ok, reasons, daily_start_eq, peak_eq, now), elig = await asyncio.wait_for(
+            asyncio.to_thread(_build),
             timeout=runtime.settings.order_timeout_sec,
         )
         if not term.connected or acc is None:
@@ -1345,6 +1777,12 @@ def create_app(
             peak_drawdown_pct=peak_dd_pct,
             max_daily_drawdown_pct=runtime.settings.max_daily_drawdown_pct,
             max_peak_drawdown_pct=runtime.settings.max_peak_drawdown_pct,
+            selected_instrument=runtime.selected_instrument,
+            supported_instruments=list(SUPPORTED_INSTRUMENTS),
+            hard_lock_enforced=True,
+            instrument_lock_generation=runtime.lock_generation,
+            selected_broker_symbol=elig.selected_broker_symbol,
+            selected_instrument_available=elig.selected_instrument_available,
         )
 
     @app.get("/symbols", response_model=List[SymbolSpecResponse], dependencies=[Depends(verify_bearer_token)])
@@ -1376,6 +1814,7 @@ def create_app(
                 stops_level=s.stops_level,
                 trade_mode=s.trade_mode,
                 session_open=s.session_open,
+                is_selected=(s.requested_symbol.strip().upper() == runtime.selected_instrument),
             )
             for s in specs
         ]
@@ -1383,12 +1822,25 @@ def create_app(
     @app.get("/quotes/{symbol}", response_model=QuoteResponse, dependencies=[Depends(verify_bearer_token)])
     async def get_quote(symbol: str) -> QuoteResponse:
         def _fetch():
+            req_sym = symbol.strip().upper()
+            locked_sym = runtime.selected_instrument
+            locked_broker = runtime._selected_broker_symbol()
+            if req_sym in SUPPORTED_INSTRUMENTS and not is_symbol_locked_match(req_sym, locked_sym, locked_broker):
+                raise HTTPException(
+                    status_code=status.HTTP_403_FORBIDDEN,
+                    detail=f"Instrument hard lock: active instrument is {locked_sym}; quotes for '{req_sym}' are restricted.",
+                )
             term = runtime.gateway.ensure_connected()
             if not term.connected:
                 raise HTTPException(status_code=503, detail=term.last_error or "MT5 disconnected")
             q = runtime.gateway.get_quote(symbol)
             if q is None:
                 raise HTTPException(status_code=404, detail=f"Symbol '{symbol}' unavailable on MT5.")
+            if not is_symbol_locked_match(q.requested_symbol, locked_sym, locked_broker) and req_sym != locked_sym:
+                raise HTTPException(
+                    status_code=status.HTTP_403_FORBIDDEN,
+                    detail=f"Instrument hard lock: active instrument is {locked_sym}; quotes for '{symbol}' are restricted.",
+                )
             runtime._resolved_symbols[q.requested_symbol] = q.broker_symbol
             m1 = runtime.gateway.get_candles(q.broker_symbol, "M1", 150)
             m5 = runtime.gateway.get_candles(q.broker_symbol, "M5", 100)
@@ -1422,6 +1874,7 @@ def create_app(
                 stops_level=q.spec.stops_level,
                 trade_mode=q.spec.trade_mode,
                 session_open=q.spec.session_open,
+                is_selected=True,
             ),
             candles_m1=[CandleItem(**c.__dict__) for c in m1],
             candles_m5=[CandleItem(**c.__dict__) for c in m5],
@@ -1452,6 +1905,61 @@ def create_app(
         )
         return [HistoryDealItem(**d.__dict__) for d in rows]
 
+    @app.post("/signals/ingest", response_model=SignalItem, dependencies=[Depends(verify_bearer_token)])
+    async def ingest_signal(req: SignalIngestRequest) -> SignalItem:
+        now = int(time.time())
+        locked_sym = runtime.selected_instrument
+        if req.symbol != locked_sym:
+            msg = (
+                f"Instrument hard lock rejected incoming signal for '{req.symbol}': "
+                f"active instrument is '{locked_sym}'."
+            )
+            runtime.db.log_connection_event("SIGNAL_REJECTED_HARD_LOCK", "WARNING", msg)
+            raise HTTPException(status_code=status.HTTP_403_FORBIDDEN, detail=msg)
+        if req.instrument_lock_generation is not None and req.instrument_lock_generation != runtime.lock_generation:
+            msg = (
+                f"Stale incoming signal lock generation {req.instrument_lock_generation} rejected "
+                f"(active generation={runtime.lock_generation})."
+            )
+            runtime.db.log_connection_event("SIGNAL_REJECTED_STALE_GEN", "WARNING", msg)
+            raise HTTPException(status_code=status.HTTP_403_FORBIDDEN, detail=msg)
+
+        candle_ep = req.candle_epoch or now
+        sig_id = req.signal_id or f"{locked_sym}:{req.timeframe}:{req.direction}:{candle_ep}"
+        exp_ep = req.expires_epoch or (now + runtime.settings.signal_ttl_sec)
+        rr = req.risk_reward_ratio
+        if rr is None:
+            sl_dist = abs(req.entry_price - req.stop_loss)
+            tp_dist = abs(req.take_profit - req.entry_price)
+            rr = round(tp_dist / max(sl_dist, 1e-9), 2)
+
+        sig = SignalItem(
+            signal_id=sig_id,
+            symbol=locked_sym,
+            timeframe=req.timeframe.upper().strip(),
+            direction=req.direction,
+            entry_price=req.entry_price,
+            stop_loss=req.stop_loss,
+            take_profit=req.take_profit,
+            risk_reward_ratio=rr,
+            strategy=req.strategy,
+            confidence=req.confidence,
+            regime=req.regime,
+            rationale=req.rationale,
+            candle_epoch=candle_ep,
+            created_epoch=now,
+            expires_epoch=exp_ep,
+            execution_status="DETECTED",
+            status="DETECTED",
+            instrument_lock_generation=runtime.lock_generation,
+            lock_version=runtime.lock_generation,
+            archived=False,
+        )
+        sig_dict = sig.model_dump()
+        runtime.db.save_signal(sig_dict)
+        runtime.publish_signal(sig_dict)
+        return sig
+
     @app.get("/signals", response_model=List[SignalItem], dependencies=[Depends(verify_bearer_token)])
     async def get_signals(
         scan_now: bool = Query(default=True),
@@ -1461,6 +1969,11 @@ def create_app(
         status_filter: Optional[str] = Query(default=None, alias="status"),
         limit: int = Query(default=50, ge=1, le=200),
     ) -> List[SignalItem]:
+        if symbol and symbol.strip().upper() != runtime.selected_instrument:
+            raise HTTPException(
+                status_code=status.HTTP_403_FORBIDDEN,
+                detail=f"Instrument hard lock: active instrument is {runtime.selected_instrument}; signals for '{symbol}' are isolated.",
+            )
         if scan_now and runtime.scanning_enabled:
             def _scan_and_maybe_exec():
                 runtime.scan_once()
@@ -1474,10 +1987,12 @@ def create_app(
         else:
             runtime.db.expire_stale_signals()
         rows, _ = runtime.db.list_signals(
-            symbol=symbol,
+            symbol=runtime.selected_instrument,
             direction=direction,
             timeframe=timeframe,
             status=status_filter,
+            lock_generation=runtime.lock_generation,
+            include_archived=False,
             limit=limit,
             offset=0,
         )
@@ -1492,12 +2007,43 @@ def create_app(
         limit: int = Query(default=25, ge=1, le=200),
         offset: int = Query(default=0, ge=0),
     ) -> PaginatedSignalsResponse:
+        if symbol and symbol.strip().upper() != runtime.selected_instrument:
+            raise HTTPException(
+                status_code=status.HTTP_403_FORBIDDEN,
+                detail=f"Instrument hard lock: active instrument is {runtime.selected_instrument}; '{symbol}' signals are archived.",
+            )
         runtime.db.expire_stale_signals()
+        rows, total = runtime.db.list_signals(
+            symbol=runtime.selected_instrument,
+            direction=direction,
+            timeframe=timeframe,
+            status=status_filter,
+            lock_generation=runtime.lock_generation,
+            include_archived=False,
+            limit=limit,
+            offset=offset,
+        )
+        return PaginatedSignalsResponse(
+            items=[_to_signal_item(r) for r in rows],
+            total=total,
+            limit=limit,
+            offset=offset,
+            has_more=(offset + len(rows)) < total,
+        )
+
+    @app.get("/signals/archive", response_model=PaginatedSignalsResponse, dependencies=[Depends(verify_bearer_token)])
+    async def get_signals_archive(
+        symbol: Optional[str] = Query(default=None),
+        direction: Optional[str] = Query(default=None),
+        timeframe: Optional[str] = Query(default=None),
+        limit: int = Query(default=25, ge=1, le=200),
+        offset: int = Query(default=0, ge=0),
+    ) -> PaginatedSignalsResponse:
         rows, total = runtime.db.list_signals(
             symbol=symbol,
             direction=direction,
             timeframe=timeframe,
-            status=status_filter,
+            archived_only=True,
             limit=limit,
             offset=offset,
         )
@@ -1515,6 +2061,14 @@ def create_app(
         row = runtime.db.get_signal(signal_id)
         if row is None:
             raise HTTPException(status_code=404, detail=f"Signal '{signal_id}' not found.")
+        if not runtime._is_signal_active_for_lock(row):
+            raise HTTPException(
+                status_code=status.HTTP_403_FORBIDDEN,
+                detail=(
+                    f"Signal '{signal_id}' belongs to unselected or superseded/archived instrument state "
+                    f"(active={runtime.selected_instrument}, gen={runtime.lock_generation})."
+                ),
+            )
         return _to_signal_detail(row)
 
     @app.get("/alerts", response_model=PaginatedAlertsResponse, dependencies=[Depends(verify_bearer_token)])
@@ -1605,6 +2159,9 @@ def create_app(
                         "scanning_enabled": runtime.scanning_enabled,
                         "execution_enabled": runtime.execution_enabled,
                         "mt5_connected": bool(runtime._last_mt5_connected),
+                        "selected_instrument": runtime.selected_instrument,
+                        "instrument_lock_generation": runtime.lock_generation,
+                        "hard_lock_enforced": True,
                     },
                     "timestamp_epoch": int(time.time()),
                 }
@@ -1653,6 +2210,9 @@ def create_app(
                 specs_by_symbol=specs,
                 signal_record=sig_row,
                 unresolved_intents=runtime.db.get_unresolved_intents(),
+                selected_instrument=runtime.selected_instrument,
+                lock_generation=runtime.lock_generation,
+                selected_broker_symbol=runtime._selected_broker_symbol(),
             )
 
         return await asyncio.wait_for(asyncio.to_thread(_val), timeout=runtime.settings.order_timeout_sec)
@@ -1739,16 +2299,27 @@ def create_app(
             raise HTTPException(status_code=503, detail=term.last_error or "MT5 terminal unavailable")
 
         if req.start_scanning:
+            sym = runtime.selected_instrument
+            resolved_sym = await asyncio.to_thread(runtime.gateway.resolve_symbol, sym)
+            q_sym = await asyncio.to_thread(runtime.gateway.get_quote, sym) if resolved_sym else None
+            if not resolved_sym or q_sym is None or not q_sym.spec.available or q_sym.spec.trade_mode == "DISABLED":
+                runtime.scanning_enabled = False
+                raise HTTPException(
+                    status_code=status.HTTP_400_BAD_REQUEST,
+                    detail=f"Cannot start scanning: locked instrument '{sym}' is unavailable on MT5.",
+                )
+            runtime._resolved_symbols[sym] = q_sym.broker_symbol
             was_scanning = runtime.scanning_enabled
             runtime.scanning_enabled = True
-            runtime.db.log_connection_event("SCANNER_STARTED", "INFO", "Signal scanner started by remote control.")
+            runtime.db.log_connection_event("SCANNER_STARTED", "INFO", f"Signal scanner started for locked instrument {sym}.")
             if not was_scanning:
                 runtime.emit_alert(
                     category=AlertCategory.INFO.value,
                     severity=AlertSeverity.INFO.value,
                     source="scanner",
-                    message="MT5 market scanner started.",
-                    dedup_key=f"scanner_started:{int(time.time() * 10)}",
+                    symbol=sym,
+                    message=f"MT5 market scanner started for locked instrument {sym}.",
+                    dedup_key=f"scanner_started:{sym}:{int(time.time() * 10)}",
                 )
 
         if req.authorize_demo_execution:
@@ -1777,13 +2348,14 @@ def create_app(
             runtime.db.log_connection_event(
                 "DEMO_EXECUTION_AUTHORIZED",
                 "WARNING",
-                f"DEMO_ONLY execution explicitly authorized for {acc.company} ({acc.server}) #{acc.login}.",
+                f"DEMO_ONLY execution explicitly authorized for {acc.company} ({acc.server}) #{acc.login} [{runtime.selected_instrument}].",
             )
             runtime.emit_alert(
                 category=AlertCategory.WARNING.value,
                 severity=AlertSeverity.WARNING.value,
                 source="execution_control",
-                message=f"DEMO execution explicitly authorized for {acc.company} ({acc.server}) #{acc.login}.",
+                symbol=runtime.selected_instrument,
+                message=f"DEMO execution explicitly authorized for {acc.company} ({acc.server}) #{acc.login} [{runtime.selected_instrument}].",
                 dedup_key=f"demo_exec_auth:{int(time.time() * 10)}",
             )
 
@@ -1795,6 +2367,9 @@ def create_app(
             state_label=state_label,
             message="Scanning / control state updated.",
             timestamp_epoch=int(time.time()),
+            selected_instrument=runtime.selected_instrument,
+            hard_lock_enforced=True,
+            instrument_lock_generation=runtime.lock_generation,
         )
 
     @app.post("/control/stop", response_model=ControlResponse, dependencies=[Depends(verify_bearer_token)])
@@ -1807,7 +2382,8 @@ def create_app(
                     category=AlertCategory.WARNING.value,
                     severity=AlertSeverity.WARNING.value,
                     source="scanner",
-                    message="MT5 market scanner stopped by operator.",
+                    symbol=runtime.selected_instrument,
+                    message=f"MT5 market scanner stopped by operator [{runtime.selected_instrument}].",
                     dedup_key=f"scanner_stopped:{int(time.time() * 10)}",
                 )
         if req.disable_execution:
@@ -1821,6 +2397,7 @@ def create_app(
                     category=AlertCategory.WARNING.value,
                     severity=AlertSeverity.WARNING.value,
                     source="execution_control",
+                    symbol=runtime.selected_instrument,
                     message="Demo execution disabled by emergency/operator stop.",
                     dedup_key=f"demo_exec_stopped:{int(time.time() * 10)}",
                 )
@@ -1841,6 +2418,9 @@ def create_app(
             state_label=state_label,
             message="Emergency stop / disable applied.",
             timestamp_epoch=int(time.time()),
+            selected_instrument=runtime.selected_instrument,
+            hard_lock_enforced=True,
+            instrument_lock_generation=runtime.lock_generation,
         )
 
     return app

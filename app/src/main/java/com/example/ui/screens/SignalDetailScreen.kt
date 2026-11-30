@@ -107,7 +107,7 @@ fun SignalDetailScreen(
                         )
                     }
                 }
-                if (signal != null) {
+                if (signal != null && !signal.archived) {
                     IconButton(
                         onClick = { shareDetailIntent(context, onFormatSignalShareText(signal)) },
                         modifier = Modifier.size(48.dp)
@@ -166,7 +166,27 @@ fun SignalDetailScreen(
                         modifier = Modifier.testTag("detail_status_badge")
                     )
                 }
+                if (signal.archived) {
+                    Spacer(modifier = Modifier.height(8.dp))
+                    Box(
+                        modifier = Modifier
+                            .fillMaxWidth()
+                            .clip(RoundedCornerShape(10.dp))
+                            .background(AegisGold.copy(alpha = 0.14f))
+                            .border(1.dp, AegisGold.copy(alpha = 0.45f), RoundedCornerShape(10.dp))
+                            .padding(10.dp)
+                            .testTag("detail_archived_banner")
+                    ) {
+                        Text(
+                            text = "ARCHIVED • ${signal.invalidatedReason ?: "Previous instrument lock generation"}",
+                            style = MaterialTheme.typography.bodySmall,
+                            color = AegisGold
+                        )
+                    }
+                }
                 Spacer(modifier = Modifier.height(10.dp))
+                DetailRow("Signal ID", signal.id)
+                DetailRow("Lock Generation", "Gen #${signal.instrumentLockGeneration}")
                 DetailRow("Strategy", signal.strategy.ifBlank { unavailable })
                 DetailRow("Confidence", "${(signal.confidence * 100).toInt()}%")
                 DetailRow("Entry Price", if (signal.entryPrice > 0.0) String.format(Locale.US, "%.2f", signal.entryPrice) else unavailable)

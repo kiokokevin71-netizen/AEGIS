@@ -108,11 +108,25 @@ class BridgeDatabase:
                     rejection_reason TEXT,
                     created_utc TEXT,
                     updated_utc TEXT,
-                    expires_utc TEXT
+                    expires_utc TEXT,
+                    instrument_lock_generation INTEGER NOT NULL DEFAULT 1,
+                    archived INTEGER NOT NULL DEFAULT 0,
+                    invalidated_reason TEXT
                 )
                 """
             )
             self._migrate_signal_columns(cur)
+            cur.execute(
+                """
+                CREATE TABLE IF NOT EXISTS instrument_lock_state (
+                    id INTEGER PRIMARY KEY CHECK (id = 1),
+                    selected_instrument TEXT NOT NULL,
+                    lock_generation INTEGER NOT NULL DEFAULT 1,
+                    updated_epoch INTEGER NOT NULL,
+                    updated_reason TEXT NOT NULL
+                )
+                """
+            )
             cur.execute(
                 """
                 CREATE TABLE IF NOT EXISTS execution_intents (
@@ -207,6 +221,9 @@ class BridgeDatabase:
             ("created_utc", "TEXT"),
             ("updated_utc", "TEXT"),
             ("expires_utc", "TEXT"),
+            ("instrument_lock_generation", "INTEGER DEFAULT 1"),
+            ("archived", "INTEGER DEFAULT 0"),
+            ("invalidated_reason", "TEXT"),
         ]
         for col, col_type in migrations:
             if col not in existing:
@@ -215,6 +232,72 @@ class BridgeDatabase:
     def close(self) -> None:
         with self._lock:
             self._conn.close()
+
+    def get_or_init_instrument_lock(
+        self,
+        default_instrument: str = "XAUUSD",
+        now_epoch: Optional[int] = None,
+    ) -> Dict[str, Any]:
+        now = now_epoch if now_epoch is not None else int(time.time())
+        clean_default = default_instrument.strip().upper() or "XAUUSD"
+        with self._lock:
+            row = self._conn.execute(
+                "SELECT selected_instrument, lock_generation, updated_epoch, updated_reason FROM instrument_lock_state WHERE id = 1"
+            ).fetchone()
+            if row is not None:
+                return {
+                    "selected_instrument": str(row["selected_instrument"]).strip().upper(),
+                    "lock_generation": int(row["lock_generation"] or 1),
+                    "updated_epoch": int(row["updated_epoch"] or now),
+                    "updated_reason": str(row["updated_reason"] or "persisted"),
+                }
+            self._conn.execute(
+                """
+                INSERT INTO instrument_lock_state (
+                    id, selected_instrument, lock_generation, updated_epoch, updated_reason
+                ) VALUES (1, ?, 1, ?, 'startup_default')
+                """,
+                (clean_default, now),
+            )
+            self._conn.commit()
+            return {
+                "selected_instrument": clean_default,
+                "lock_generation": 1,
+                "updated_epoch": now,
+                "updated_reason": "startup_default",
+            }
+
+    def set_instrument_lock(
+        self,
+        selected_instrument: str,
+        lock_generation: int,
+        reason: str,
+        now_epoch: Optional[int] = None,
+    ) -> Dict[str, Any]:
+        now = now_epoch if now_epoch is not None else int(time.time())
+        clean_sym = selected_instrument.strip().upper()
+        gen = max(1, int(lock_generation))
+        with self._lock:
+            self._conn.execute(
+                """
+                INSERT INTO instrument_lock_state (
+                    id, selected_instrument, lock_generation, updated_epoch, updated_reason
+                ) VALUES (1, ?, ?, ?, ?)
+                ON CONFLICT(id) DO UPDATE SET
+                    selected_instrument = excluded.selected_instrument,
+                    lock_generation = excluded.lock_generation,
+                    updated_epoch = excluded.updated_epoch,
+                    updated_reason = excluded.updated_reason
+                """,
+                (clean_sym, gen, now, reason),
+            )
+            self._conn.commit()
+            return {
+                "selected_instrument": clean_sym,
+                "lock_generation": gen,
+                "updated_epoch": now,
+                "updated_reason": reason,
+            }
 
     def _row_to_signal_dict(self, row: sqlite3.Row) -> Dict[str, Any]:
         d = dict(row)
@@ -235,6 +318,10 @@ class BridgeDatabase:
         d["created_utc"] = d.get("created_utc") or epoch_to_utc(d.get("created_epoch"))
         d["updated_utc"] = d.get("updated_utc") or epoch_to_utc(d.get("updated_epoch") or d.get("created_epoch"))
         d["expires_utc"] = d.get("expires_utc") or epoch_to_utc(d.get("expires_epoch"))
+        lock_gen = int(d.get("instrument_lock_generation") or 1)
+        d["instrument_lock_generation"] = lock_gen
+        d["lock_version"] = lock_gen
+        d["archived"] = bool(d.get("archived") or 0)
         return d
 
     def _row_to_alert_dict(self, row: sqlite3.Row) -> Dict[str, Any]:
@@ -306,6 +393,9 @@ class BridgeDatabase:
         created_utc = signal.get("created_utc") or epoch_to_utc(created_epoch)
         updated_utc = signal.get("updated_utc") or epoch_to_utc(now)
         expires_utc = signal.get("expires_utc") or epoch_to_utc(expires_epoch)
+        lock_gen = int(signal.get("instrument_lock_generation") or signal.get("lock_version") or 1)
+        archived_int = 1 if signal.get("archived") else 0
+        invalidated_reason = signal.get("invalidated_reason")
         with self._lock:
             cur = self._conn.execute(
                 """
@@ -315,13 +405,14 @@ class BridgeDatabase:
                     created_epoch, expires_epoch, execution_status, updated_epoch,
                     ema9, ema21, ema50, rsi14, atr14, spread_points, quote_age_sec,
                     validation_passed, validation_reasons_json, rejection_reason,
-                    created_utc, updated_utc, expires_utc
-                ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+                    created_utc, updated_utc, expires_utc,
+                    instrument_lock_generation, archived, invalidated_reason
+                ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
                 ON CONFLICT(signal_id) DO NOTHING
                 """,
                 (
                     signal["signal_id"],
-                    signal["symbol"],
+                    str(signal["symbol"]).strip().upper(),
                     signal["timeframe"],
                     signal["direction"],
                     signal["entry_price"],
@@ -350,6 +441,9 @@ class BridgeDatabase:
                     created_utc,
                     updated_utc,
                     expires_utc,
+                    lock_gen,
+                    archived_int,
+                    invalidated_reason,
                 ),
             )
             self._conn.commit()
@@ -432,11 +526,77 @@ class BridgeDatabase:
             self._conn.commit()
             return [self._row_to_signal_dict(r) for r in updated_rows]
 
-    def get_known_signal_keys(self, limit: int = 500) -> Dict[str, int]:
+    def invalidate_and_archive_signals_for_switch(
+        self,
+        previous_symbol: Optional[str] = None,
+        previous_generation: Optional[int] = None,
+        reason: str = "Instrument hard lock switched; prior signals invalidated and archived",
+        now_epoch: Optional[int] = None,
+    ) -> int:
+        now = now_epoch if now_epoch is not None else int(time.time())
+        utc_now = epoch_to_utc(now)
+        where = ["COALESCE(archived, 0) = 0"]
+        params: List[Any] = []
+        if previous_symbol and previous_generation is not None:
+            where.append("(UPPER(symbol) = ? OR COALESCE(instrument_lock_generation, 1) <= ?)")
+            params.extend([previous_symbol.strip().upper(), int(previous_generation)])
+        elif previous_symbol:
+            where.append("UPPER(symbol) = ?")
+            params.append(previous_symbol.strip().upper())
+        elif previous_generation is not None:
+            where.append("COALESCE(instrument_lock_generation, 1) <= ?")
+            params.append(int(previous_generation))
+
+        where_sql = " AND ".join(where)
+        with self._lock:
+            cur1 = self._conn.execute(
+                f"""
+                UPDATE signal_history
+                SET execution_status = 'CANCELLED',
+                    archived = 1,
+                    invalidated_reason = ?,
+                    rejection_reason = COALESCE(rejection_reason, ?),
+                    execution_error = COALESCE(execution_error, ?),
+                    updated_epoch = ?,
+                    updated_utc = ?
+                WHERE {where_sql}
+                  AND execution_status IN ('DETECTED', 'VALIDATED', 'QUEUED', 'SCAN_ONLY', 'EXECUTING', 'CLAIMED')
+                """,
+                (reason, reason, reason, now, utc_now, *params),
+            )
+            cur2 = self._conn.execute(
+                f"""
+                UPDATE signal_history
+                SET archived = 1,
+                    invalidated_reason = COALESCE(invalidated_reason, ?),
+                    updated_epoch = ?,
+                    updated_utc = ?
+                WHERE {where_sql}
+                """,
+                (reason, now, utc_now, *params),
+            )
+            self._conn.commit()
+            return int(cur1.rowcount or 0) + int(cur2.rowcount or 0)
+
+    def get_known_signal_keys(
+        self,
+        limit: int = 500,
+        symbol: Optional[str] = None,
+        lock_generation: Optional[int] = None,
+    ) -> Dict[str, int]:
+        where = ["COALESCE(archived, 0) = 0"]
+        params: List[Any] = []
+        if symbol:
+            where.append("UPPER(symbol) = ?")
+            params.append(symbol.strip().upper())
+        if lock_generation is not None:
+            where.append("COALESCE(instrument_lock_generation, 1) = ?")
+            params.append(int(lock_generation))
+        where_sql = "WHERE " + " AND ".join(where)
         with self._lock:
             rows = self._conn.execute(
-                "SELECT signal_id, created_epoch FROM signal_history ORDER BY created_epoch DESC LIMIT ?",
-                (limit,),
+                f"SELECT signal_id, created_epoch FROM signal_history {where_sql} ORDER BY created_epoch DESC LIMIT ?",
+                tuple(params + [limit]),
             ).fetchall()
             return {str(r["signal_id"]): int(r["created_epoch"]) for r in rows}
 
@@ -560,11 +720,21 @@ class BridgeDatabase:
         direction: Optional[str] = None,
         timeframe: Optional[str] = None,
         status: Optional[str] = None,
+        lock_generation: Optional[int] = None,
+        include_archived: bool = False,
+        archived_only: bool = False,
         limit: int = 50,
         offset: int = 0,
     ) -> Tuple[List[Dict[str, Any]], int]:
         where: List[str] = []
         params: List[Any] = []
+        if archived_only:
+            where.append("COALESCE(archived, 0) = 1")
+        elif not include_archived:
+            where.append("COALESCE(archived, 0) = 0")
+        if lock_generation is not None:
+            where.append("COALESCE(instrument_lock_generation, 1) = ?")
+            params.append(int(lock_generation))
         if symbol:
             where.append("UPPER(symbol) = ?")
             params.append(symbol.strip().upper())

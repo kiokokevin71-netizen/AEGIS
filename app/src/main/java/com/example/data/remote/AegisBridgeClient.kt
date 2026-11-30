@@ -22,6 +22,7 @@ import com.example.domain.model.SignalDirection
 import com.example.domain.model.SignalStatus
 import com.example.domain.model.StopStage
 import com.example.domain.model.StreamConnectionState
+import com.example.domain.model.normalizeSupportedInstrument
 import com.example.domain.quant.Indicators
 import okhttp3.Response
 import okhttp3.WebSocket
@@ -115,7 +116,10 @@ data class BridgeHealthStatus(
     val executionEnabled: Boolean,
     val stateLabel: String,
     val lastError: String?,
-    val timestampEpoch: Long
+    val timestampEpoch: Long,
+    val selectedInstrument: String = "XAUUSD",
+    val hardLockEnforced: Boolean = true,
+    val instrumentLockGeneration: Int = 1
 )
 
 class BridgeAuthException(val httpCode: Int, message: String) : IllegalStateException(message)
@@ -209,6 +213,10 @@ class AegisBridgeClient(
     @Volatile private var expectedBroker: String = "Deriv.com Limited"
     @Volatile private var configuredServer: String = ""
     @Volatile private var activeSymbol: String = "XAUUSD"
+    @Volatile private var activeLockGeneration: Int = 1
+
+    fun currentActiveSymbol(): String = activeSymbol
+    fun currentLockGeneration(): Int = activeLockGeneration
 
     private val _account = MutableStateFlow(AccountTelemetry(connectionType = ConnectionType.AEGIS_BRIDGE))
     val account: StateFlow<AccountTelemetry> = _account.asStateFlow()
@@ -269,7 +277,7 @@ class AegisBridgeClient(
         authToken = bearerToken.trim()
         this.expectedBroker = expectedBroker.trim().ifBlank { "Deriv.com Limited" }
         this.configuredServer = expectedServer.trim()
-        this.activeSymbol = symbol.trim().ifBlank { "XAUUSD" }.uppercase(Locale.US)
+        this.activeSymbol = normalizeSupportedInstrument(symbol) ?: "XAUUSD"
         return Result.success(validUrl)
     }
 
@@ -422,10 +430,37 @@ class AegisBridgeClient(
                         "signal" -> {
                             val data = obj.optJSONObject("data") ?: return
                             val parsed = parseSignalObject(data, "${_account.value.brokerName} (${_account.value.brokerServer})")
+                            val sigInst = normalizeSupportedInstrument(parsed.symbol)
+                            if (sigInst != activeSymbol || parsed.archived || parsed.instrumentLockGeneration != activeLockGeneration) {
+                                return
+                            }
                             val current = _bridgeSignals.value.toMutableList()
                             current.removeAll { it.id == parsed.id }
                             current.add(0, parsed)
                             _bridgeSignals.value = current.sortedByDescending { it.createdAtMs }
+                        }
+                        "instrument_changed" -> {
+                            val data = obj.optJSONObject("data") ?: return
+                            val newInst = normalizeSupportedInstrument(data.optString("selected_instrument")) ?: return
+                            val newGen = data.optInt("instrument_lock_generation", activeLockGeneration + 1).coerceAtLeast(1)
+                            activeSymbol = newInst
+                            activeLockGeneration = newGen
+                            _bridgeSignals.value = emptyList()
+                            _quote.value = MarketQuote(symbol = newInst, displayName = "$newInst (MT5)")
+                            _account.value = _account.value.copy(
+                                selectedInstrument = newInst,
+                                hardLockEnforced = true,
+                                instrumentLockGeneration = newGen,
+                                selectedBrokerSymbol = data.optString("selected_broker_symbol").ifBlank { newInst },
+                                selectedInstrumentAvailable = data.optBoolean("selected_instrument_available", true)
+                            )
+                            _diagnostics.value = _diagnostics.value?.copy(
+                                selectedInstrument = newInst,
+                                hardLockEnforced = true,
+                                instrumentLockGeneration = newGen,
+                                selectedBrokerSymbol = data.optString("selected_broker_symbol").ifBlank { newInst },
+                                selectedInstrumentAvailable = data.optBoolean("selected_instrument_available", true)
+                            )
                         }
                         "alert" -> {
                             val data = obj.optJSONObject("data") ?: return
@@ -647,7 +682,10 @@ class AegisBridgeClient(
                 executionEnabled = healthJson.optBoolean("execution_enabled", false),
                 stateLabel = healthJson.optString("state_label", "DISCONNECTED"),
                 lastError = healthJson.optString("last_error").ifBlank { null },
-                timestampEpoch = healthJson.optLong("timestamp_epoch", System.currentTimeMillis() / 1000L)
+                timestampEpoch = healthJson.optLong("timestamp_epoch", System.currentTimeMillis() / 1000L),
+                selectedInstrument = normalizeSupportedInstrument(healthJson.optString("selected_instrument")) ?: activeSymbol,
+                hardLockEnforced = healthJson.optBoolean("hard_lock_enforced", true),
+                instrumentLockGeneration = healthJson.optInt("instrument_lock_generation", activeLockGeneration).coerceAtLeast(1)
             )
         }
     }
@@ -874,6 +912,84 @@ class AegisBridgeClient(
         }
     }
 
+    suspend fun selectInstrument(instrument: String): Result<BridgeDiagnostics> = withContext(Dispatchers.IO) {
+        val normalized = normalizeSupportedInstrument(instrument)
+            ?: return@withContext Result.failure(
+                IllegalArgumentException("Unsupported instrument '$instrument'. Select one of: XAUUSD, BTCUSD, EURUSD, GBPUSD.")
+            )
+        if (baseUrl.isBlank() || authToken.isBlank()) {
+            return@withContext Result.failure(IllegalStateException("Windows Bridge must be connected to switch the locked instrument."))
+        }
+        val payload = JSONObject().put("instrument", normalized)
+        val res = executePostJson("$baseUrl/instrument/select", authToken, payload)
+        if (res.isFailure) {
+            val errMsg = res.exceptionOrNull()?.message ?: "Instrument switch rejected by bridge"
+            _events.tryEmit(DerivEventLog("Instrument Switch Rejected", errMsg, isError = true))
+            return@withContext Result.failure(IllegalStateException(errMsg))
+        }
+        val statusObj = res.getOrThrow()
+        val confirmedInst = normalizeSupportedInstrument(statusObj.optString("selected_instrument")) ?: normalized
+        val confirmedGen = statusObj.optInt("instrument_lock_generation", activeLockGeneration + 1).coerceAtLeast(1)
+        activeSymbol = confirmedInst
+        activeLockGeneration = confirmedGen
+        _bridgeSignals.value = emptyList()
+        _quote.value = MarketQuote(symbol = confirmedInst, displayName = "$confirmedInst (MT5)")
+
+        val updatedDiag = (_diagnostics.value ?: BridgeDiagnostics()).copy(
+            selectedInstrument = confirmedInst,
+            hardLockEnforced = statusObj.optBoolean("hard_lock_enforced", true),
+            instrumentLockGeneration = confirmedGen,
+            selectedBrokerSymbol = statusObj.optString("selected_broker_symbol").ifBlank { confirmedInst },
+            selectedInstrumentAvailable = statusObj.optBoolean("selected_instrument_available", true),
+            openPositionsForInstrument = statusObj.optInt("open_positions_for_instrument", 0),
+            pendingExecutionIntents = statusObj.optInt("pending_execution_intents", 0),
+            switchEligible = statusObj.optBoolean("switch_eligible", true),
+            switchBlockedReason = statusObj.optString("switch_blocked_reason").ifBlank { null },
+            scanningEnabled = statusObj.optBoolean("scanning_enabled", _account.value.scanningEnabled),
+            executionEnabled = statusObj.optBoolean("execution_enabled", _account.value.executionEnabled)
+        )
+        _diagnostics.value = updatedDiag
+        _account.value = _account.value.copy(
+            selectedInstrument = updatedDiag.selectedInstrument,
+            hardLockEnforced = updatedDiag.hardLockEnforced,
+            instrumentLockGeneration = updatedDiag.instrumentLockGeneration,
+            selectedBrokerSymbol = updatedDiag.selectedBrokerSymbol,
+            selectedInstrumentAvailable = updatedDiag.selectedInstrumentAvailable,
+            openPositionsForInstrument = updatedDiag.openPositionsForInstrument,
+            pendingExecutionIntents = updatedDiag.pendingExecutionIntents,
+            switchEligible = updatedDiag.switchEligible,
+            switchBlockedReason = updatedDiag.switchBlockedReason
+        )
+        _events.tryEmit(DerivEventLog("Instrument Hard-Locked", "Switched locked instrument to $confirmedInst (Gen #$confirmedGen)."))
+        syncAllOnce()
+        Result.success(_diagnostics.value ?: updatedDiag)
+    }
+
+    suspend fun fetchInstrumentStatus(): Result<BridgeDiagnostics> = withContext(Dispatchers.IO) {
+        if (baseUrl.isBlank() || authToken.isBlank()) {
+            return@withContext Result.failure(IllegalStateException("Windows Bridge is not connected."))
+        }
+        executeGetJson("$baseUrl/instrument", authToken, includeAuth = true).map { statusObj ->
+            val inst = normalizeSupportedInstrument(statusObj.optString("selected_instrument")) ?: activeSymbol
+            val gen = statusObj.optInt("instrument_lock_generation", activeLockGeneration).coerceAtLeast(1)
+            activeSymbol = inst
+            activeLockGeneration = gen
+            val updated = (_diagnostics.value ?: BridgeDiagnostics()).copy(
+                selectedInstrument = inst,
+                hardLockEnforced = statusObj.optBoolean("hard_lock_enforced", true),
+                instrumentLockGeneration = gen,
+                selectedBrokerSymbol = statusObj.optString("selected_broker_symbol").ifBlank { null },
+                selectedInstrumentAvailable = statusObj.optBoolean("selected_instrument_available", false),
+                openPositionsForInstrument = statusObj.optInt("open_positions_for_instrument", 0),
+                pendingExecutionIntents = statusObj.optInt("pending_execution_intents", 0),
+                switchEligible = statusObj.optBoolean("switch_eligible", false),
+                switchBlockedReason = statusObj.optString("switch_blocked_reason").ifBlank { null }
+            )
+            _diagnostics.value = updated
+            updated
+        }
+    }
+
     suspend fun validateOrder(
         symbol: String,
         direction: SignalDirection,
@@ -886,13 +1002,20 @@ class AegisBridgeClient(
         if (baseUrl.isBlank() || authToken.isBlank()) {
             return@withContext Result.failure(IllegalStateException("Windows Bridge is not connected."))
         }
+        val reqInst = normalizeSupportedInstrument(symbol)
+        if (reqInst == null || reqInst != activeSymbol) {
+            return@withContext Result.failure(
+                IllegalStateException("Single-instrument hard lock rejected order validation for '$symbol'. Active locked instrument is $activeSymbol.")
+            )
+        }
         val payload = JSONObject()
-            .put("symbol", symbol.uppercase(Locale.US))
+            .put("symbol", reqInst)
             .put("direction", direction.label)
             .put("volume", volumeLots)
             .put("stop_loss", stopLoss ?: JSONObject.NULL)
             .put("take_profit", takeProfit ?: JSONObject.NULL)
             .put("signal_id", signalId ?: JSONObject.NULL)
+            .put("instrument_lock_generation", activeLockGeneration)
             .put("comment", comment.take(31))
 
         executePostJson("$baseUrl/orders/validate", authToken, payload).map { obj ->
@@ -922,13 +1045,20 @@ class AegisBridgeClient(
         if (baseUrl.isBlank() || authToken.isBlank()) {
             return@withContext Result.failure(IllegalStateException("Windows Bridge is not connected."))
         }
+        val reqInst = normalizeSupportedInstrument(symbol)
+        if (reqInst == null || reqInst != activeSymbol) {
+            val msg = "Single-instrument hard lock rejected order submission for '$symbol'. Active locked instrument is $activeSymbol."
+            _events.tryEmit(DerivEventLog("MT5 Execution Rejected", msg, isError = true))
+            return@withContext Result.failure(IllegalStateException(msg))
+        }
         val payload = JSONObject()
-            .put("symbol", symbol.uppercase(Locale.US))
+            .put("symbol", reqInst)
             .put("direction", direction.label)
             .put("volume", volumeLots)
             .put("stop_loss", stopLoss ?: JSONObject.NULL)
             .put("take_profit", takeProfit ?: JSONObject.NULL)
             .put("signal_id", signalId ?: JSONObject.NULL)
+            .put("instrument_lock_generation", activeLockGeneration)
             .put("comment", comment.take(31))
 
         executePostJson("$baseUrl/orders/execute", authToken, payload).map { obj ->
@@ -1029,9 +1159,37 @@ class AegisBridgeClient(
             val sourceLabel = "${acc.brokerName} (${acc.brokerServer})"
             val items = (0 until arr.length()).mapNotNull { idx ->
                 arr.optJSONObject(idx)?.let { parseSignalObject(it, sourceLabel) }
+            }.filter { sig ->
+                normalizeSupportedInstrument(sig.symbol) == activeSymbol &&
+                    !sig.archived &&
+                    sig.instrumentLockGeneration == activeLockGeneration
             }
             if (offset == 0 && symbol == null && direction == null && timeframe == null && status == null) {
                 _bridgeSignals.value = items
+            }
+            PaginatedSignalsPage(
+                items = items,
+                total = obj.optInt("total", items.size),
+                limit = obj.optInt("limit", limit),
+                offset = obj.optInt("offset", offset),
+                hasMore = obj.optBoolean("has_more", false)
+            )
+        }
+    }
+
+    suspend fun fetchArchivedSignals(
+        limit: Int = 50,
+        offset: Int = 0
+    ): Result<PaginatedSignalsPage> = withContext(Dispatchers.IO) {
+        if (baseUrl.isBlank() || authToken.isBlank()) {
+            return@withContext Result.failure(IllegalStateException("Windows Bridge is not connected."))
+        }
+        executeGetJson("$baseUrl/signals/archive?limit=$limit&offset=$offset", authToken, includeAuth = true).map { obj ->
+            val arr = obj.optJSONArray("items") ?: JSONArray()
+            val acc = _account.value
+            val sourceLabel = "${acc.brokerName} (${acc.brokerServer})"
+            val items = (0 until arr.length()).mapNotNull { idx ->
+                arr.optJSONObject(idx)?.let { parseSignalObject(it, sourceLabel).copy(archived = true) }
             }
             PaginatedSignalsPage(
                 items = items,
@@ -1128,6 +1286,14 @@ class AegisBridgeClient(
 
     suspend fun postSignalWebhook(webhookUrl: String, signal: ScannedSignal): Result<Unit> =
         withContext(Dispatchers.IO) {
+            val sigInst = normalizeSupportedInstrument(signal.symbol)
+            if (sigInst != activeSymbol || signal.archived || signal.instrumentLockGeneration != activeLockGeneration) {
+                return@withContext Result.failure(
+                    IllegalStateException(
+                        "Signal sharing blocked by single-instrument hard lock (${signal.symbol} Gen #${signal.instrumentLockGeneration} != $activeSymbol Gen #$activeLockGeneration)."
+                    )
+                )
+            }
             val url = webhookUrl.trim()
             if (url.isBlank()) {
                 return@withContext Result.failure(IllegalArgumentException("Webhook URL is blank"))
@@ -1136,26 +1302,33 @@ class AegisBridgeClient(
                 return@withContext Result.failure(IllegalArgumentException("Webhook URL must use https://"))
             }
             try {
+                val rrStr = signal.riskRewardRatio?.let { String.format(Locale.US, "%.2f", it) } ?: "--"
                 val summary = buildString {
-                    append("AEGIS MT5 Signal: ${signal.direction.label} ${signal.symbol} (${signal.timeframe}) ")
+                    append("AEGIS MT5 Signal [${signal.id}]: ${signal.direction.label} ${signal.symbol} (${signal.timeframe}) ")
                     append("@ ${String.format(Locale.US, "%.2f", signal.entryPrice)} | ")
                     append("SL: ${signal.stopLoss?.let { String.format(Locale.US, "%.2f", it) } ?: "--"} | ")
                     append("TP: ${signal.takeProfit?.let { String.format(Locale.US, "%.2f", it) } ?: "--"} | ")
-                    append("Conf: ${(signal.confidence * 100).toInt()}% | ${signal.sourceBroker}")
+                    append("R:R: $rrStr | Strategy: ${signal.strategy} | Conf: ${(signal.confidence * 100).toInt()}% | ")
+                    append("LockGen: #${signal.instrumentLockGeneration} | ${signal.sourceBroker}")
                 }
                 val payload = JSONObject()
                     .put("content", summary)
                     .put("text", summary)
+                    .put("signal_id", signal.id)
+                    .put("instrument", signal.symbol)
                     .put("symbol", signal.symbol)
                     .put("timeframe", signal.timeframe)
                     .put("direction", signal.direction.label)
                     .put("entry_price", signal.entryPrice)
                     .put("stop_loss", signal.stopLoss ?: JSONObject.NULL)
                     .put("take_profit", signal.takeProfit ?: JSONObject.NULL)
+                    .put("risk_reward_ratio", signal.riskRewardRatio ?: JSONObject.NULL)
+                    .put("strategy", signal.strategy)
                     .put("confidence", signal.confidence)
                     .put("regime", signal.regime.label)
                     .put("broker", signal.sourceBroker)
                     .put("timestamp_ms", signal.createdAtMs)
+                    .put("instrument_lock_generation", signal.instrumentLockGeneration)
 
                 val req = Request.Builder()
                     .url(url)
@@ -1262,6 +1435,15 @@ class AegisBridgeClient(
                 }
             }
         }
+        val parsedSelected = normalizeSupportedInstrument(obj.optString("selected_instrument")) ?: activeSymbol
+        val parsedGen = obj.optInt("instrument_lock_generation", activeLockGeneration).coerceAtLeast(1)
+        if (obj.has("selected_instrument")) {
+            if (parsedSelected != activeSymbol || parsedGen != activeLockGeneration) {
+                _bridgeSignals.value = emptyList()
+            }
+            activeSymbol = parsedSelected
+            activeLockGeneration = parsedGen
+        }
         return BridgeDiagnostics(
             mt5Connected = obj.optBoolean("mt5_connected", false),
             terminalInitialized = obj.optBoolean("terminal_initialized", false),
@@ -1282,7 +1464,16 @@ class AegisBridgeClient(
             executionEnabled = obj.optBoolean("execution_enabled", false),
             resolvedSymbols = symMap,
             uptimeSec = obj.optDouble("uptime_sec", 0.0),
-            lastError = obj.optString("last_error").ifBlank { null }
+            lastError = obj.optString("last_error").ifBlank { null },
+            selectedInstrument = parsedSelected,
+            hardLockEnforced = obj.optBoolean("hard_lock_enforced", true),
+            instrumentLockGeneration = parsedGen,
+            selectedBrokerSymbol = obj.optString("selected_broker_symbol").ifBlank { null },
+            selectedInstrumentAvailable = obj.optBoolean("selected_instrument_available", false),
+            openPositionsForInstrument = obj.optInt("open_positions_for_instrument", 0),
+            pendingExecutionIntents = obj.optInt("pending_execution_intents", 0),
+            switchEligible = obj.optBoolean("switch_eligible", false),
+            switchBlockedReason = obj.optString("switch_blocked_reason").ifBlank { null }
         )
     }
 
@@ -1296,7 +1487,9 @@ class AegisBridgeClient(
         val freeMargin = acc.optDouble("free_margin", equity).takeIf { it.isFinite() } ?: equity
         val marginLevel = acc.optDouble("margin_level", 0.0).takeIf { it.isFinite() } ?: 0.0
         val leverage = acc.optInt("leverage", 0)
-        val floating = equity - balance
+        val explicitFloating = acc.optDouble("floating_pnl").takeIf { it.isFinite() }
+            ?: acc.optDouble("profit").takeIf { it.isFinite() }
+        val floating = explicitFloating ?: (equity - balance)
         val brokerCompany = acc.optString("broker_company", "Deriv.com Limited").ifBlank { "Deriv.com Limited" }
         val serverName = acc.optString("server", "").ifBlank { "UNKNOWN" }
         val loginId = acc.opt("login")?.toString().orEmpty()
@@ -1305,6 +1498,16 @@ class AegisBridgeClient(
         val exec = acc.optBoolean("execution_enabled", false)
         val opMode = acc.optString("operating_mode", "DEMO_ONLY")
         val tradeMode = acc.optString("trade_mode", if (isDemo) "DEMO" else "REAL")
+        val parsedSelected = normalizeSupportedInstrument(acc.optString("selected_instrument")) ?: activeSymbol
+        val parsedGen = acc.optInt("instrument_lock_generation", activeLockGeneration).coerceAtLeast(1)
+        if (acc.has("selected_instrument")) {
+            if (parsedSelected != activeSymbol || parsedGen != activeLockGeneration) {
+                _bridgeSignals.value = emptyList()
+            }
+            activeSymbol = parsedSelected
+            activeLockGeneration = parsedGen
+        }
+        val diag = _diagnostics.value
 
         val syncedEpochMs = acc.optLong("synced_epoch", System.currentTimeMillis() / 1000L) * 1000L
         val accountKey = "$loginId@$serverName"
@@ -1373,7 +1576,16 @@ class AegisBridgeClient(
             bridgeMaxDailyDrawdownPct = rawMaxDailyDd,
             bridgeMaxPeakDrawdownPct = rawMaxPeakDd,
             statusMessage = statusMsg,
-            lastSyncedEpochMs = syncedEpochMs
+            lastSyncedEpochMs = syncedEpochMs,
+            selectedInstrument = parsedSelected,
+            hardLockEnforced = acc.optBoolean("hard_lock_enforced", true),
+            instrumentLockGeneration = parsedGen,
+            selectedBrokerSymbol = diag?.selectedBrokerSymbol ?: parsedSelected,
+            selectedInstrumentAvailable = diag?.selectedInstrumentAvailable ?: false,
+            openPositionsForInstrument = diag?.openPositionsForInstrument ?: 0,
+            pendingExecutionIntents = diag?.pendingExecutionIntents ?: 0,
+            switchEligible = diag?.switchEligible ?: false,
+            switchBlockedReason = diag?.switchBlockedReason
         )
 
         val currentHistory = _drawdownHistory.value
@@ -1538,7 +1750,11 @@ class AegisBridgeClient(
         val out = ArrayList<ScannedSignal>(arr.length())
         for (i in 0 until arr.length()) {
             val s = arr.optJSONObject(i) ?: continue
-            out.add(parseSignalObject(s, sourceLabel))
+            val parsed = parseSignalObject(s, sourceLabel)
+            val sigInst = normalizeSupportedInstrument(parsed.symbol)
+            if (sigInst == activeSymbol && !parsed.archived && parsed.instrumentLockGeneration == activeLockGeneration) {
+                out.add(parsed)
+            }
         }
         _bridgeSignals.value = out
         return out
@@ -1567,10 +1783,12 @@ class AegisBridgeClient(
             val v = s.optDouble(key)
             return v.takeIf { it.isFinite() }
         }
+        val rawSym = s.optString("symbol").ifBlank { s.optString("instrument", activeSymbol) }
+        val strat = s.optString("strategy").ifBlank { s.optString("strategy_id", "EMA_MOMENTUM_ATR_V1") }
 
         return ScannedSignal(
             id = s.optString("signal_id"),
-            symbol = s.optString("symbol", "XAUUSD"),
+            symbol = rawSym,
             timeframe = s.optString("timeframe", "M1"),
             direction = dir,
             confidence = s.optDouble("confidence", 0.0).takeIf { it.isFinite() } ?: 0.0,
@@ -1579,14 +1797,14 @@ class AegisBridgeClient(
             takeProfit = optFiniteDouble("take_profit")?.takeIf { it > 0.0 },
             regime = regime,
             sourceBroker = sourceLabel,
-            winningAgent = s.optString("strategy", "BRIDGE_SCANNER"),
+            winningAgent = strat,
             rationale = s.optString("rationale", ""),
             candleEpochSec = s.optLong("candle_epoch", 0L),
             createdAtMs = createdSec * 1000L,
             executionStatus = status.label,
-            riskRewardRatio = optFiniteDouble("risk_reward_ratio"),
+            riskRewardRatio = optFiniteDouble("risk_reward_ratio") ?: optFiniteDouble("risk_reward"),
             expiresEpochSec = if (!s.isNull("expires_epoch")) s.optLong("expires_epoch").takeIf { it > 0L } else null,
-            strategy = s.optString("strategy", "EMA_MOMENTUM_ATR_V1"),
+            strategy = strat,
             status = status,
             ema9 = optFiniteDouble("ema9"),
             ema21 = optFiniteDouble("ema21"),
@@ -1601,7 +1819,10 @@ class AegisBridgeClient(
             updatedAtMs = updatedSec * 1000L,
             executionTicket = if (!s.isNull("execution_ticket")) s.optLong("execution_ticket").takeIf { it > 0L } else null,
             executionIntentId = if (!s.isNull("execution_intent_id")) s.optString("execution_intent_id").ifBlank { null } else null,
-            executionError = if (!s.isNull("execution_error")) s.optString("execution_error").ifBlank { null } else null
+            executionError = if (!s.isNull("execution_error")) s.optString("execution_error").ifBlank { null } else null,
+            instrumentLockGeneration = s.optInt("instrument_lock_generation", 1).coerceAtLeast(1),
+            archived = s.optBoolean("archived", false),
+            invalidatedReason = if (!s.isNull("invalidated_reason")) s.optString("invalidated_reason").ifBlank { null } else null
         )
     }
 

@@ -72,7 +72,10 @@ data class SignalHistoryEntity(
     val updatedAtMs: Long = createdAtMs,
     val executionTicket: Long? = null,
     val executionIntentId: String? = null,
-    val executionError: String? = null
+    val executionError: String? = null,
+    val instrumentLockGeneration: Int = 1,
+    val archived: Boolean = false,
+    val invalidatedReason: String? = null
 )
 
 @Entity(tableName = "execution_history")
@@ -135,6 +138,37 @@ interface JournalDao {
 interface SignalHistoryDao {
     @Query("SELECT * FROM signal_history ORDER BY createdAtMs DESC LIMIT 200")
     fun observeRecentSignals(): Flow<List<SignalHistoryEntity>>
+
+    @Query(
+        """
+        SELECT * FROM signal_history
+        WHERE archived = 0 AND UPPER(symbol) = UPPER(:symbol) AND instrumentLockGeneration = :generation
+        ORDER BY createdAtMs DESC
+        LIMIT 200
+        """
+    )
+    fun observeActiveSignalsForLock(symbol: String, generation: Int): Flow<List<SignalHistoryEntity>>
+
+    @Query("SELECT * FROM signal_history WHERE archived = 1 ORDER BY createdAtMs DESC LIMIT 200")
+    fun observeArchivedSignals(): Flow<List<SignalHistoryEntity>>
+
+    @Query(
+        """
+        UPDATE signal_history
+        SET archived = 1,
+            status = CASE WHEN status IN ('EXECUTED', 'REJECTED', 'EXPIRED', 'CANCELLED') THEN status ELSE 'CANCELLED' END,
+            executionStatus = CASE WHEN status IN ('EXECUTED', 'REJECTED', 'EXPIRED', 'CANCELLED') THEN executionStatus ELSE 'CANCELLED' END,
+            invalidatedReason = COALESCE(invalidatedReason, :reason),
+            updatedAtMs = :updatedAtMs
+        WHERE archived = 0 AND (UPPER(symbol) != UPPER(:newSymbol) OR instrumentLockGeneration < :newGeneration)
+        """
+    )
+    suspend fun invalidateAndArchiveSignalsBeforeSwitch(
+        newSymbol: String,
+        newGeneration: Int,
+        reason: String,
+        updatedAtMs: Long = System.currentTimeMillis()
+    )
 
     @Query("SELECT * FROM signal_history WHERE signalId = :signalId LIMIT 1")
     suspend fun getById(signalId: String): SignalHistoryEntity?
@@ -247,7 +281,7 @@ interface AlertDao {
         ExecutionHistoryEntity::class,
         AlertEntity::class
     ],
-    version = 3,
+    version = 4,
     exportSchema = false
 )
 abstract class AegisDatabase : RoomDatabase() {
@@ -304,6 +338,14 @@ abstract class AegisDatabase : RoomDatabase() {
             }
         }
 
+        val MIGRATION_3_4 = object : Migration(3, 4) {
+            override fun migrate(db: SupportSQLiteDatabase) {
+                db.execSQL("ALTER TABLE signal_history ADD COLUMN instrumentLockGeneration INTEGER NOT NULL DEFAULT 1")
+                db.execSQL("ALTER TABLE signal_history ADD COLUMN archived INTEGER NOT NULL DEFAULT 0")
+                db.execSQL("ALTER TABLE signal_history ADD COLUMN invalidatedReason TEXT")
+            }
+        }
+
         fun getInstance(context: Context): AegisDatabase {
             return INSTANCE ?: synchronized(this) {
                 INSTANCE ?: Room.databaseBuilder(
@@ -311,7 +353,7 @@ abstract class AegisDatabase : RoomDatabase() {
                     AegisDatabase::class.java,
                     "aegis_audit.db"
                 )
-                    .addMigrations(MIGRATION_2_3)
+                    .addMigrations(MIGRATION_2_3, MIGRATION_3_4)
                     .build()
                     .also { INSTANCE = it }
             }
@@ -376,7 +418,10 @@ fun SignalHistoryEntity.toDomain(): ScannedSignal {
         updatedAtMs = if (updatedAtMs > 0L) updatedAtMs else createdAtMs,
         executionTicket = executionTicket,
         executionIntentId = executionIntentId,
-        executionError = executionError
+        executionError = executionError,
+        instrumentLockGeneration = instrumentLockGeneration.coerceAtLeast(1),
+        archived = archived,
+        invalidatedReason = invalidatedReason
     )
 }
 
@@ -419,7 +464,10 @@ fun ScannedSignal.toEntity(): SignalHistoryEntity {
         updatedAtMs = updatedAtMs,
         executionTicket = executionTicket,
         executionIntentId = executionIntentId,
-        executionError = executionError
+        executionError = executionError,
+        instrumentLockGeneration = instrumentLockGeneration.coerceAtLeast(1),
+        archived = archived,
+        invalidatedReason = invalidatedReason
     )
 }
 

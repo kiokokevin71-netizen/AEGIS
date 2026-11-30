@@ -111,6 +111,9 @@ class FirestoreSyncRepository(
                     signal.executionTicket?.let { put("executionTicket", it) }
                     signal.executionIntentId?.take(128)?.let { put("executionIntentId", it) }
                     signal.executionError?.take(300)?.let { put("executionError", it) }
+                    put("instrumentLockGeneration", signal.instrumentLockGeneration.coerceAtLeast(1))
+                    put("archived", signal.archived)
+                    signal.invalidatedReason?.take(200)?.let { put("invalidatedReason", it) }
                     put("updatedEpoch", signal.updatedAtMs / 1000L)
                     put("updatedAt", FieldValue.serverTimestamp())
                 }
@@ -151,6 +154,9 @@ class FirestoreSyncRepository(
                     signal.executionTicket?.let { put("executionTicket", it) }
                     signal.executionIntentId?.take(128)?.let { put("executionIntentId", it) }
                     signal.executionError?.take(300)?.let { put("executionError", it) }
+                    put("instrumentLockGeneration", signal.instrumentLockGeneration.coerceAtLeast(1))
+                    put("archived", signal.archived)
+                    signal.invalidatedReason?.take(200)?.let { put("invalidatedReason", it) }
                     put("candleEpoch", signal.candleEpochSec)
                     put("createdEpoch", createdEpoch)
                     put("expiresEpoch", signal.expiresEpochSec ?: (createdEpoch + 180L))
@@ -290,7 +296,10 @@ class FirestoreSyncRepository(
             updatedAtMs = updatedEpoch * 1000L,
             executionTicket = (get("executionTicket") as? Number)?.toLong(),
             executionIntentId = getString("executionIntentId"),
-            executionError = getString("executionError")
+            executionError = getString("executionError"),
+            instrumentLockGeneration = ((get("instrumentLockGeneration") as? Number)?.toInt() ?: 1).coerceAtLeast(1),
+            archived = getBoolean("archived") == true,
+            invalidatedReason = getString("invalidatedReason")
         )
     }
 

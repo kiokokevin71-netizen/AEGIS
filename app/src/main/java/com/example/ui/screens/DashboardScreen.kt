@@ -54,6 +54,7 @@ import com.example.domain.model.BridgeConnectionState
 import com.example.domain.model.ConnectionStatus
 import com.example.domain.model.ConnectionType
 import com.example.domain.model.SignalDirection
+import com.example.domain.model.normalizeSupportedInstrument
 import com.example.ui.AegisUiState
 import com.example.ui.components.AegisGlassCard
 import com.example.ui.components.DrawdownAlertSeverity
@@ -176,6 +177,14 @@ fun DashboardScreen(
                         }
                     }
                 }
+            }
+
+            // 1b. Authoritative Single-Instrument Hard Lock Terminal Banner
+            item {
+                HardLockTerminalStatusCard(
+                    state = state,
+                    isConnected = isConnected
+                )
             }
 
             // Connection Prompt Banner when Disconnected, Reconnecting, Auth Failed, or MT5 Offline
@@ -385,11 +394,14 @@ fun DashboardScreen(
                                 style = MaterialTheme.typography.titleLarge,
                                 color = AegisTextPrimary
                             )
+                            val activeInstrument = normalizeSupportedInstrument(state.account.selectedInstrument)
+                                ?: normalizeSupportedInstrument(state.config.mt5Symbol)
+                                ?: "XAUUSD"
                             Text(
                                 text = if (isConnected) {
                                     "${state.quote.symbol} • ${state.quote.regime.label} • Coordinator: ${state.coordinator.action.label}"
                                 } else {
-                                    "DISCONNECTED • Awaiting live XAUUSD market feed"
+                                    "DISCONNECTED • Awaiting live $activeInstrument market feed"
                                 },
                                 style = MaterialTheme.typography.bodySmall,
                                 color = AegisTextSecondary
@@ -444,8 +456,18 @@ private fun HeroEquityBlock(
     } else {
         "DISCONNECTED"
     }
-    val dailyPnl = acc.dailyPnl
-    val dailyPct = acc.dailyPnlPct
+    val liveFloatingPnl = if (
+        acc.equity != null &&
+        acc.balance != null &&
+        abs(acc.floatingPnl) < 1e-9 &&
+        abs(acc.equity - acc.balance) > 1e-9
+    ) {
+        acc.equity - acc.balance
+    } else {
+        acc.floatingPnl
+    }
+    val bal = acc.balance ?: 0.0
+    val floatingPct = if (bal > 0.0) (liveFloatingPnl / bal) * 100.0 else 0.0
 
     Column(
         modifier = modifier,
@@ -483,15 +505,16 @@ private fun HeroEquityBlock(
                 color = if (isConnected) AegisTextPrimary else AegisTextMuted,
                 modifier = Modifier.testTag("hero_equity_text")
             )
-            if (isConnected && dailyPnl != null) {
-                val positive = dailyPnl >= 0
+            if (isConnected && (acc.equity != null || acc.balance != null)) {
+                val positive = liveFloatingPnl >= 0.0
                 val badgeColor = if (positive) AegisEmerald else AegisCrimson
                 val sign = if (positive) "+" else "-"
                 StatusPillBadge(
-                    text = "Daily $sign$${String.format(Locale.US, "%.2f", abs(dailyPnl))} (${
-                        String.format(Locale.US, "%.2f%%", dailyPct ?: 0.0)
+                    text = "Floating $sign$${String.format(Locale.US, "%.2f", abs(liveFloatingPnl))} (${
+                        String.format(Locale.US, "%.2f%%", floatingPct)
                     })",
-                    accentColor = badgeColor
+                    accentColor = badgeColor,
+                    modifier = Modifier.testTag("hero_floating_pnl_badge")
                 )
             }
         }
@@ -571,12 +594,15 @@ private fun HeroMiniCardsRow(
 
         // Mini Card 3: Live Quote & Regime
         AegisGlassCard(modifier = Modifier.width(166.dp)) {
+            val activeInstrument = normalizeSupportedInstrument(state.account.selectedInstrument)
+                ?: normalizeSupportedInstrument(state.config.mt5Symbol)
+                ?: "XAUUSD"
             Row(
                 verticalAlignment = Alignment.CenterVertically,
                 horizontalArrangement = Arrangement.spacedBy(6.dp)
             ) {
                 Icon(Icons.Default.Speed, contentDescription = null, tint = AegisIceBlue, modifier = Modifier.size(15.dp))
-                Text("XAU/USD Live", style = MaterialTheme.typography.bodySmall, color = AegisTextSecondary)
+                Text("$activeInstrument Live", style = MaterialTheme.typography.bodySmall, color = AegisTextSecondary)
             }
             Spacer(modifier = Modifier.height(4.dp))
             Text(
@@ -857,38 +883,88 @@ private fun GlobalRiskExposureCard(
             when (val ai = state.aiInsightState) {
                 is AiInsightState.Idle -> Unit
                 is AiInsightState.Loading -> {
-                    Text(
-                        text = "Analyzing live telemetry with Gemini...",
-                        style = MaterialTheme.typography.bodySmall,
-                        color = AegisCyan
-                    )
+                    Row(
+                        verticalAlignment = Alignment.CenterVertically,
+                        horizontalArrangement = Arrangement.spacedBy(8.dp)
+                    ) {
+                        StatusPillBadge(
+                            text = "GEMINI ANALYZING",
+                            accentColor = AegisCyan,
+                            modifier = Modifier.testTag("dashboard_gemini_status_badge")
+                        )
+                        Text(
+                            text = "Synthesizing live telemetry...",
+                            style = MaterialTheme.typography.bodySmall,
+                            color = AegisCyan
+                        )
+                    }
+                }
+                is AiInsightState.Retrying -> {
+                    Row(
+                        verticalAlignment = Alignment.CenterVertically,
+                        horizontalArrangement = Arrangement.spacedBy(8.dp)
+                    ) {
+                        StatusPillBadge(
+                            text = "RETRY ${ai.attempt}/${ai.maxAttempts} • ${ai.remainingSec}s",
+                            accentColor = AegisGold,
+                            modifier = Modifier.testTag("dashboard_gemini_status_badge")
+                        )
+                        Text(
+                            text = ai.reason,
+                            style = MaterialTheme.typography.bodySmall,
+                            color = AegisGold,
+                            maxLines = 1,
+                            overflow = TextOverflow.Ellipsis
+                        )
+                    }
                 }
                 is AiInsightState.Streaming -> {
-                    Text(
-                        text = ai.text.take(140) + if (ai.text.length > 140) "..." else "",
-                        style = MaterialTheme.typography.bodySmall,
-                        color = AegisTextSecondary,
-                        maxLines = 2,
-                        overflow = TextOverflow.Ellipsis
-                    )
+                    Column(verticalArrangement = Arrangement.spacedBy(4.dp)) {
+                        StatusPillBadge(
+                            text = "GEMINI STREAMING",
+                            accentColor = AegisCyan,
+                            modifier = Modifier.testTag("dashboard_gemini_status_badge")
+                        )
+                        Text(
+                            text = ai.text.take(140) + if (ai.text.length > 140) "..." else "",
+                            style = MaterialTheme.typography.bodySmall,
+                            color = AegisTextSecondary,
+                            maxLines = 2,
+                            overflow = TextOverflow.Ellipsis
+                        )
+                    }
                 }
                 is AiInsightState.Success -> {
-                    Text(
-                        text = ai.text.take(140) + if (ai.text.length > 140) "..." else "",
-                        style = MaterialTheme.typography.bodySmall,
-                        color = AegisTextSecondary,
-                        maxLines = 2,
-                        overflow = TextOverflow.Ellipsis
-                    )
+                    Column(verticalArrangement = Arrangement.spacedBy(4.dp)) {
+                        StatusPillBadge(
+                            text = "GEMINI BRIEF READY",
+                            accentColor = AegisEmerald,
+                            modifier = Modifier.testTag("dashboard_gemini_status_badge")
+                        )
+                        Text(
+                            text = ai.text.take(140) + if (ai.text.length > 140) "..." else "",
+                            style = MaterialTheme.typography.bodySmall,
+                            color = AegisTextSecondary,
+                            maxLines = 2,
+                            overflow = TextOverflow.Ellipsis
+                        )
+                    }
                 }
                 is AiInsightState.Error -> {
-                    Text(
-                        text = ai.message,
-                        style = MaterialTheme.typography.bodySmall,
-                        color = AegisCrimson,
-                        maxLines = 3,
-                        overflow = TextOverflow.Ellipsis
-                    )
+                    Column(verticalArrangement = Arrangement.spacedBy(4.dp)) {
+                        StatusPillBadge(
+                            text = if (ai.isRetryableError) "GEMINI UNREACHABLE" else "GEMINI ERROR",
+                            accentColor = AegisCrimson,
+                            modifier = Modifier.testTag("dashboard_gemini_status_badge")
+                        )
+                        Text(
+                            text = ai.message,
+                            style = MaterialTheme.typography.bodySmall,
+                            color = AegisCrimson,
+                            maxLines = 3,
+                            overflow = TextOverflow.Ellipsis
+                        )
+                    }
                 }
             }
         }
@@ -1096,3 +1172,113 @@ private fun RecessedStatBox(
         )
     }
 }
+
+@Composable
+private fun HardLockTerminalStatusCard(
+    state: AegisUiState,
+    isConnected: Boolean
+) {
+    val acc = state.account
+    val diag = state.bridgeDiagnostics
+    val activeInstrument = normalizeSupportedInstrument(acc.selectedInstrument)
+        ?: normalizeSupportedInstrument(state.config.mt5Symbol)
+        ?: "XAUUSD"
+    val hardLockEnforced = acc.hardLockEnforced
+    val lockGen = acc.instrumentLockGeneration.coerceAtLeast(state.config.instrumentLockGeneration).coerceAtLeast(1)
+    val scanningActive = isConnected && (acc.scanningEnabled || state.config.chartScannerEnabled)
+    val autoExecActive = isConnected && acc.executionEnabled && acc.isVirtual && acc.brokerVerified
+    val accountStatusText = when {
+        !isConnected -> "DISCONNECTED"
+        acc.isVirtual && acc.brokerVerified -> "VERIFIED DEMO"
+        !acc.isVirtual -> "LIVE (BLOCKED)"
+        else -> acc.accountTypeLabel
+    }
+
+    AegisGlassCard(
+        highlighted = true,
+        modifier = Modifier
+            .fillMaxWidth()
+            .testTag("dashboard_hard_lock_card")
+    ) {
+        Row(
+            modifier = Modifier.fillMaxWidth(),
+            horizontalArrangement = Arrangement.SpaceBetween,
+            verticalAlignment = Alignment.CenterVertically
+        ) {
+            Row(
+                verticalAlignment = Alignment.CenterVertically,
+                horizontalArrangement = Arrangement.spacedBy(8.dp)
+            ) {
+                Icon(
+                    imageVector = Icons.Default.Shield,
+                    contentDescription = "Hard lock status",
+                    tint = if (hardLockEnforced) AegisCyan else AegisCrimson,
+                    modifier = Modifier.size(18.dp)
+                )
+                Text(
+                    text = "ACTIVE INSTRUMENT: $activeInstrument",
+                    style = MaterialTheme.typography.titleMedium,
+                    color = AegisTextPrimary,
+                    modifier = Modifier.testTag("dashboard_active_instrument_text")
+                )
+            }
+            StatusPillBadge(
+                text = "GEN #$lockGen",
+                accentColor = AegisCyan,
+                showDot = false
+            )
+        }
+
+        Spacer(modifier = Modifier.height(8.dp))
+
+        Column(
+            modifier = Modifier
+                .fillMaxWidth()
+                .clip(RoundedCornerShape(10.dp))
+                .background(AegisInsetPanel)
+                .border(1.dp, AegisBorderSubtle, RoundedCornerShape(10.dp))
+                .padding(horizontal = 10.dp, vertical = 8.dp),
+            verticalArrangement = Arrangement.spacedBy(4.dp)
+        ) {
+            Row(
+                modifier = Modifier.fillMaxWidth(),
+                horizontalArrangement = Arrangement.SpaceBetween
+            ) {
+                Text(
+                    text = "HARD LOCK: ${if (hardLockEnforced) "ENFORCED" else "BYPASSED"}",
+                    style = MaterialTheme.typography.labelMedium,
+                    color = if (hardLockEnforced) AegisEmerald else AegisCrimson
+                )
+                Text(
+                    text = "SCANNING: ${if (scanningActive) "ACTIVE" else "PAUSED"}",
+                    style = MaterialTheme.typography.labelMedium,
+                    color = if (scanningActive) AegisCyan else AegisGold
+                )
+            }
+            Row(
+                modifier = Modifier.fillMaxWidth(),
+                horizontalArrangement = Arrangement.SpaceBetween
+            ) {
+                Text(
+                    text = "AUTO EXECUTION: ${if (autoExecActive) "ACTIVE" else "DISABLED"}",
+                    style = MaterialTheme.typography.labelMedium,
+                    color = if (autoExecActive) AegisEmerald else AegisTextSecondary
+                )
+                Text(
+                    text = "ACCOUNT: $accountStatusText",
+                    style = MaterialTheme.typography.labelMedium,
+                    color = if (isConnected && acc.isVirtual && acc.brokerVerified) AegisEmerald else AegisGold
+                )
+            }
+            val brokerSym = diag?.selectedBrokerSymbol ?: acc.selectedBrokerSymbol
+            if (!brokerSym.isNullOrBlank()) {
+                Text(
+                    text = "Broker Symbol: $brokerSym • Open: ${diag?.openPositionsForInstrument ?: acc.openPositionsForInstrument} • Pending Intents: ${diag?.pendingExecutionIntents ?: acc.pendingExecutionIntents}",
+                    style = MaterialTheme.typography.labelSmall,
+                    color = AegisTextMuted
+                )
+            }
+        }
+    }
+}
+

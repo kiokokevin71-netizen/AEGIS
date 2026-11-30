@@ -531,7 +531,8 @@ fun GlobalRiskHourglassGauge(
 fun XauUsdCandlestickChart(
     candles: List<OhlcCandle>,
     currentBid: Double?,
-    modifier: Modifier = Modifier
+    modifier: Modifier = Modifier,
+    symbolLabel: String = "XAUUSD"
 ) {
     val visible = androidx.compose.runtime.remember(candles) { candles.takeLast(55) }
     val ema9 = androidx.compose.runtime.remember(visible) { Indicators.emaSeries(visible.map { it.close }, 9) }
@@ -544,7 +545,7 @@ fun XauUsdCandlestickChart(
                 contentAlignment = Alignment.Center
             ) {
                 Text(
-                    text = "NO LIVE CANDLES • CONNECT ACCOUNT TO STREAM XAUUSD",
+                    text = "NO LIVE CANDLES • CONNECT ACCOUNT TO STREAM $symbolLabel",
                     style = MaterialTheme.typography.labelSmall,
                     color = AegisTextMuted
                 )

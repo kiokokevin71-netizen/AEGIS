@@ -98,8 +98,11 @@ class GeminiAnalystRepository(
     private val context: Context? = null,
     private val textClient: GeminiTextStreamClient = FirebaseGeminiTextStreamClient(),
     private val appCheckProbe: (suspend () -> AppCheckDiagnostics?) = {
-        context?.let { runCatching { probeAppCheckToken(it, timeoutMs = 4_000L) }.getOrNull() }
-    }
+        context?.let { runCatching { probeAppCheckToken(it, timeoutMs = 8_000L) }.getOrNull() }
+    },
+    private val maxRetryAttempts: Int = DEFAULT_MAX_ATTEMPTS,
+    private val backoffScheduleMs: List<Long> = DEFAULT_BACKOFF_MS,
+    private val delayFn: suspend (Long) -> Unit = { ms -> kotlinx.coroutines.delay(ms) }
 ) {
 
     companion object {
@@ -107,6 +110,8 @@ class GeminiAnalystRepository(
         const val DEFAULT_MODEL = "gemini-3.8-flash"
         const val FALLBACK_MODEL = "gemini-3.5-flash-lite"
         const val REQUEST_TIMEOUT_MS = 60_000L
+        const val DEFAULT_MAX_ATTEMPTS = 4
+        val DEFAULT_BACKOFF_MS = listOf(2_000L, 4_000L, 8_000L)
 
         internal fun buildCauseChain(error: Throwable): String {
             return buildString {
@@ -132,6 +137,84 @@ class GeminiAnalystRepository(
                 lower.contains("forbidden")
         }
 
+        internal fun isRetryableError(error: Throwable): Boolean {
+            if (error is CancellationException && error !is TimeoutCancellationException) return false
+            if (error is VirtualMachineError) return false
+
+            val lower = buildCauseChain(error).lowercase(Locale.US)
+            val isPermanent = lower.contains("has not been used in project") ||
+                lower.contains("service_disabled") ||
+                (lower.contains("api") && lower.contains("disabled")) ||
+                lower.contains("app check") ||
+                lower.contains("appcheck") ||
+                lower.contains("attestation") ||
+                lower.contains("403") ||
+                lower.contains("permission_denied") ||
+                lower.contains("forbidden") ||
+                lower.contains("401") ||
+                lower.contains("unauthenticated") ||
+                lower.contains("api key") ||
+                lower.contains("429") ||
+                lower.contains("quota") ||
+                lower.contains("resource_exhausted") ||
+                lower.contains("rate limit") ||
+                lower.contains("too many attempts") ||
+                lower.contains("404") ||
+                (lower.contains("not found") && lower.contains("model")) ||
+                lower.contains("safety") ||
+                lower.contains("blocked") ||
+                lower.contains("finishreason")
+            if (isPermanent) return false
+
+            var cur: Throwable? = error
+            var depth = 0
+            while (cur != null && depth < 6) {
+                if (cur is TimeoutCancellationException ||
+                    cur is SocketTimeoutException ||
+                    cur is UnknownHostException ||
+                    cur is ConnectException ||
+                    cur is java.io.IOException
+                ) {
+                    return true
+                }
+                cur = cur.cause
+                depth++
+            }
+
+            return lower.contains("timeout") ||
+                lower.contains("timed out") ||
+                lower.contains("unable to resolve host") ||
+                lower.contains("network is unreachable") ||
+                lower.contains("connection reset") ||
+                lower.contains("failed to connect") ||
+                lower.contains("broken pipe") ||
+                lower.contains("temporarily unavailable") ||
+                lower.contains("http 500") ||
+                lower.contains("http 502") ||
+                lower.contains("http 503") ||
+                lower.contains("http 504") ||
+                lower.contains("503") ||
+                lower.contains("502") ||
+                lower.contains("504") ||
+                lower.contains("unavailable") ||
+                lower.contains("deadline_exceeded")
+        }
+
+        internal fun briefRetryReason(error: Throwable): String {
+            val lower = buildCauseChain(error).lowercase(Locale.US)
+            return when {
+                error is TimeoutCancellationException || error is SocketTimeoutException || lower.contains("timed out") || lower.contains("timeout") ->
+                    "Request timed out"
+                error is UnknownHostException || lower.contains("unable to resolve host") ->
+                    "DNS / host unreachable"
+                error is ConnectException || lower.contains("network is unreachable") || lower.contains("failed to connect") ->
+                    "Network connection interrupted"
+                lower.contains("503") || lower.contains("502") || lower.contains("504") || lower.contains("500") || lower.contains("unavailable") ->
+                    "Temporary Gemini service error"
+                else -> "Intermittent network drop"
+            }
+        }
+
         internal fun classifyFailure(
             error: Throwable,
             appCheckDiag: AppCheckDiagnostics? = null
@@ -154,9 +237,13 @@ class GeminiAnalystRepository(
                 lower.contains("app check") || lower.contains("appcheck") ||
                     lower.contains("attestation") || lower.contains("403") ||
                     lower.contains("permission_denied") || lower.contains("forbidden") -> {
-                    val diagNote = appCheckDiag?.diagnosticMessage
-                        ?: "Ensure Firebase AI Logic & App Check are provisioned and, for debug APKs, launch with a registered debug secret or register the local debug token in Firebase App Check."
-                    "Firebase App Check attestation rejected (HTTP 403). $diagNote"
+                    if (appCheckDiag?.tokenAcquired == true) {
+                        "Firebase AI request rejected (HTTP 403) despite valid App Check token (${appCheckDiag.providerName}). $rawChain"
+                    } else {
+                        val diagNote = appCheckDiag?.diagnosticMessage
+                            ?: "Ensure Firebase AI Logic & App Check are provisioned."
+                        "Firebase App Check attestation rejected (HTTP 403). $diagNote"
+                    }
                 }
                 lower.contains("429") || lower.contains("quota") || lower.contains("resource_exhausted") ||
                     lower.contains("rate limit") -> {
@@ -197,7 +284,23 @@ class GeminiAnalystRepository(
             appendLine()
             appendLine("Current Timestamp: $nowStr")
             appendLine("Connection Status: ${account.connectionStatus} | Broker: ${account.brokerServer} | Account: ${account.loginId.ifBlank { "NONE" }} (${account.accountTypeLabel})")
-            appendLine("Balance: ${account.balance?.let { String.format(Locale.US, "%.2f %s", it, account.currency) } ?: "DISCONNECTED"} | Equity: ${account.equity?.let { String.format(Locale.US, "%.2f", it) } ?: "--"} | Daily P/L: ${account.dailyPnl?.let { String.format(Locale.US, "%.2f", it) } ?: "--"}")
+            val liveFloating = if (account.connectionStatus == com.example.domain.model.ConnectionStatus.CONNECTED) {
+                val fp = if (
+                    account.equity != null &&
+                    account.balance != null &&
+                    kotlin.math.abs(account.floatingPnl) < 1e-9 &&
+                    kotlin.math.abs(account.equity - account.balance) > 1e-9
+                ) {
+                    account.equity - account.balance
+                } else {
+                    account.floatingPnl
+                }
+                val sign = if (fp >= 0.0) "+" else "-"
+                "$sign${String.format(Locale.US, "%.2f", kotlin.math.abs(fp))}"
+            } else {
+                "--"
+            }
+            appendLine("Balance: ${account.balance?.let { String.format(Locale.US, "%.2f %s", it, account.currency) } ?: "DISCONNECTED"} | Equity: ${account.equity?.let { String.format(Locale.US, "%.2f", it) } ?: "--"} | Floating P/L: $liveFloating")
             appendLine("Instrument: ${quote.symbol} | Bid: ${quote.bid ?: "NO DATA"} | Ask: ${quote.ask ?: "NO DATA"} | Spread: ${quote.spreadPoints?.toInt() ?: "--"} pts | Regime: ${quote.regime.label}")
             appendLine("Indicators: ATR(14)=${quote.atr14?.let { String.format(Locale.US, "%.2f", it) } ?: "--"}, RSI(14)=${quote.rsi14?.let { String.format(Locale.US, "%.1f", it) } ?: "--"}, EMA9=${quote.ema9?.let { String.format(Locale.US, "%.2f", it) } ?: "--"}, EMA21=${quote.ema21?.let { String.format(Locale.US, "%.2f", it) } ?: "--"}")
             appendLine("Coordinator Decision: ${coordinator.action.label} (${(coordinator.confidence * 100).toInt()}%) — ${coordinator.consensusSummary}")
@@ -237,8 +340,7 @@ class GeminiAnalystRepository(
         analytics: AnalyticsSummary,
         recentJournal: List<JournalEntry>
     ): Flow<AiInsightState> = flow {
-        emit(AiInsightState.Loading)
-
+        val totalAttempts = maxRetryAttempts.coerceAtLeast(1)
         val prompt = buildPrompt(
             account = account,
             quote = quote,
@@ -251,36 +353,103 @@ class GeminiAnalystRepository(
         )
 
         val accumulated = StringBuilder()
-        try {
-            withTimeout(REQUEST_TIMEOUT_MS) {
-                textClient.streamText(prompt).collect { piece ->
-                    if (piece.isNotEmpty()) {
-                        accumulated.append(piece)
-                        emit(AiInsightState.Streaming(accumulated.toString()))
+        var attempt = 1
+        while (attempt <= totalAttempts) {
+            emit(AiInsightState.Loading)
+            accumulated.clear()
+
+            var attemptError: Throwable? = null
+            try {
+                withTimeout(REQUEST_TIMEOUT_MS) {
+                    textClient.streamText(prompt).collect { piece ->
+                        if (piece.isNotEmpty()) {
+                            accumulated.append(piece)
+                            emit(AiInsightState.Streaming(accumulated.toString(), attempt = attempt))
+                        }
                     }
                 }
+                if (accumulated.isNotBlank()) {
+                    emit(
+                        AiInsightState.Success(
+                            text = accumulated.toString(),
+                            generatedAtMs = System.currentTimeMillis(),
+                            attemptsMade = attempt
+                        )
+                    )
+                    return@flow
+                } else {
+                    Log.w(TAG, "Gemini returned empty text stream on attempt $attempt/$totalAttempts.")
+                    emit(
+                        AiInsightState.Error(
+                            message = "Gemini returned an empty response. Please retry when telemetry is available.",
+                            attemptsMade = attempt,
+                            isRetryableError = false
+                        )
+                    )
+                    return@flow
+                }
+            } catch (e: TimeoutCancellationException) {
+                Log.w(TAG, "Gemini analysis timed out (attempt $attempt/$totalAttempts)", e)
+                attemptError = e
+            } catch (e: CancellationException) {
+                throw e
+            } catch (e: VirtualMachineError) {
+                throw e
+            } catch (e: Throwable) {
+                Log.e(TAG, "Firebase AI analysis failed on attempt $attempt/$totalAttempts: ${buildCauseChain(e)}", e)
+                attemptError = e
             }
-            if (accumulated.isNotBlank()) {
-                emit(AiInsightState.Success(accumulated.toString(), System.currentTimeMillis()))
+
+            val err = attemptError ?: break
+            val retryable = isRetryableError(err)
+            if (retryable && attempt < totalAttempts) {
+                val delayMs = if (backoffScheduleMs.isNotEmpty()) {
+                    backoffScheduleMs[(attempt - 1).coerceAtMost(backoffScheduleMs.lastIndex)]
+                } else {
+                    2_000L
+                }.coerceAtLeast(1_000L)
+                val totalSec = ((delayMs + 999L) / 1_000L).toInt().coerceAtLeast(1)
+                val reason = briefRetryReason(err)
+                val nextAttempt = attempt + 1
+
+                var remainingMs = delayMs
+                while (remainingMs > 0L) {
+                    val remainingSec = ((remainingMs + 999L) / 1_000L).toInt().coerceAtLeast(1)
+                    emit(
+                        AiInsightState.Retrying(
+                            attempt = nextAttempt,
+                            maxAttempts = totalAttempts,
+                            nextDelaySec = totalSec,
+                            remainingSec = remainingSec,
+                            reason = reason
+                        )
+                    )
+                    val stepMs = minOf(1_000L, remainingMs)
+                    delayFn(stepMs)
+                    remainingMs -= stepMs
+                }
+                attempt++
             } else {
-                Log.w(TAG, "Gemini returned empty text stream.")
-                emit(AiInsightState.Error("Gemini returned an empty response. Please retry when telemetry is available."))
+                val appCheckDiag = if (shouldProbeAppCheck(err)) {
+                    appCheckProbe()
+                } else {
+                    null
+                }
+                val baseMsg = classifyFailure(err, appCheckDiag)
+                val finalMsg = if (retryable && attempt > 1) {
+                    "$baseMsg (Failed after $attempt attempts.)"
+                } else {
+                    baseMsg
+                }
+                emit(
+                    AiInsightState.Error(
+                        message = finalMsg,
+                        attemptsMade = attempt,
+                        isRetryableError = retryable
+                    )
+                )
+                return@flow
             }
-        } catch (e: TimeoutCancellationException) {
-            Log.e(TAG, "Gemini analysis timed out", e)
-            emit(AiInsightState.Error(classifyFailure(e)))
-        } catch (e: CancellationException) {
-            throw e
-        } catch (e: VirtualMachineError) {
-            throw e
-        } catch (e: Throwable) {
-            Log.e(TAG, "Firebase AI analysis failed: ${buildCauseChain(e)}", e)
-            val appCheckDiag = if (shouldProbeAppCheck(e)) {
-                appCheckProbe()
-            } else {
-                null
-            }
-            emit(AiInsightState.Error(classifyFailure(e, appCheckDiag)))
         }
     }
 }

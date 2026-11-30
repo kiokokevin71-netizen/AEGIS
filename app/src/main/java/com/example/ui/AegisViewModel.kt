@@ -57,6 +57,7 @@ data class AegisUiState(
     val pendingOrders: List<PendingOrder> = emptyList(),
     val closedTrades: List<ClosedTrade> = emptyList(),
     val scannedSignals: List<ScannedSignal> = emptyList(),
+    val archivedSignals: List<ScannedSignal> = emptyList(),
     val filteredSignals: List<ScannedSignal> = emptyList(),
     val signalsFilter: SignalsFilterState = SignalsFilterState(),
     val selectedSignalDetail: ScannedSignal? = null,
@@ -74,6 +75,7 @@ data class AegisUiState(
     val connectionCheckResult: BridgeConnectionCheckResult? = null,
     val isTestingConnection: Boolean = false,
     val controlFeedback: String? = null,
+    val instrumentSwitchFeedback: String? = null,
     val analytics: AnalyticsSummary = AnalyticsSummary(),
     val trailing7Days: List<DailyPerformanceBucket> = emptyList(),
     val selectedDayKey: String? = null,
@@ -101,6 +103,7 @@ class AegisViewModel @JvmOverloads constructor(
     private val _selectedTimeframe = MutableStateFlow("M1")
     private val _searchQuery = MutableStateFlow("")
     private val _controlFeedback = MutableStateFlow<String?>(null)
+    private val _instrumentSwitchFeedback = MutableStateFlow<String?>(null)
     private val _signalsFilter = MutableStateFlow(SignalsFilterState())
     private val _alertsFilter = MutableStateFlow(AlertsFilterState())
     private val _selectedSignalId = MutableStateFlow<String?>(null)
@@ -172,7 +175,9 @@ class AegisViewModel @JvmOverloads constructor(
         repository.journalEntries,
         repository.backtestReport,
         repository.aiState,
-        repository.scannedSignals
+        repository.scannedSignals,
+        repository.archivedSignals,
+        _instrumentSwitchFeedback
     ) { arr ->
         @Suppress("UNCHECKED_CAST")
         MetaBundle(
@@ -182,7 +187,9 @@ class AegisViewModel @JvmOverloads constructor(
             journalEntries = arr[3] as List<JournalEntry>,
             backtestReport = arr[4] as BacktestReport?,
             aiState = arr[5] as AiInsightState,
-            scannedSignals = arr[6] as List<ScannedSignal>
+            scannedSignals = arr[6] as List<ScannedSignal>,
+            archivedSignals = arr[7] as List<ScannedSignal>,
+            instrumentSwitchFeedback = arr[8] as String?
         )
     }
 
@@ -240,6 +247,7 @@ class AegisViewModel @JvmOverloads constructor(
             pendingOrders = core.pendingOrders,
             closedTrades = core.trades,
             scannedSignals = meta.scannedSignals,
+            archivedSignals = meta.archivedSignals,
             filteredSignals = filteredSigs,
             signalsFilter = sa.signalsFilter,
             selectedSignalDetail = detail,
@@ -257,6 +265,7 @@ class AegisViewModel @JvmOverloads constructor(
             connectionCheckResult = bridge.checkResult,
             isTestingConnection = bridge.isTesting,
             controlFeedback = bridge.controlFeedback,
+            instrumentSwitchFeedback = meta.instrumentSwitchFeedback,
             analytics = quant.analytics,
             trailing7Days = quant.trailing7Days,
             selectedDayKey = meta.selectedDayKey ?: defaultToday,
@@ -298,6 +307,7 @@ class AegisViewModel @JvmOverloads constructor(
     ) {
         viewModelScope.launch {
             _controlFeedback.value = null
+            _instrumentSwitchFeedback.value = null
             repository.saveAndConnectBridgeSettings(
                 login = login,
                 broker = broker,
@@ -306,6 +316,17 @@ class AegisViewModel @JvmOverloads constructor(
                 lotSize = lotSize,
                 bridgeBaseUrl = bridgeBaseUrl,
                 bridgeAuthToken = bridgeAuthToken
+            )
+        }
+    }
+
+    fun selectTradingInstrument(instrument: String) {
+        viewModelScope.launch {
+            _instrumentSwitchFeedback.value = null
+            val res = repository.selectTradingInstrument(instrument)
+            _instrumentSwitchFeedback.value = res.fold(
+                onSuccess = { it },
+                onFailure = { it.message ?: "Instrument switch rejected." }
             )
         }
     }
@@ -428,6 +449,7 @@ class AegisViewModel @JvmOverloads constructor(
     fun disconnectAccount() {
         viewModelScope.launch {
             _controlFeedback.value = null
+            _instrumentSwitchFeedback.value = null
             repository.disconnectAndClear()
         }
     }
@@ -558,7 +580,9 @@ class AegisViewModel @JvmOverloads constructor(
         val journalEntries: List<JournalEntry>,
         val backtestReport: BacktestReport?,
         val aiState: AiInsightState,
-        val scannedSignals: List<ScannedSignal>
+        val scannedSignals: List<ScannedSignal>,
+        val archivedSignals: List<ScannedSignal>,
+        val instrumentSwitchFeedback: String?
     )
 
     private data class SignalsAlertsBundle(

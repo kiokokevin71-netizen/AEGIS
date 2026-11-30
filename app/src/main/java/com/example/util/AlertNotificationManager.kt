@@ -42,8 +42,18 @@ class AlertNotificationManager(private val context: Context) {
         }
     }
 
-    fun notifyIfEligible(alert: AegisAlert) {
+    fun notifyIfEligible(alert: AegisAlert, activeInstrument: String? = null) {
         if (alert.acknowledged) return
+        val normalizedActive = com.example.domain.model.normalizeSupportedInstrument(activeInstrument)
+        val normalizedAlertSym = com.example.domain.model.normalizeSupportedInstrument(alert.symbol)
+        if (normalizedActive != null && !alert.symbol.isNullOrBlank()) {
+            val isSignalOrTrade = alert.category == AlertCategory.TRADE || !alert.signalId.isNullOrBlank()
+            val symbolMatches = normalizedAlertSym == normalizedActive ||
+                alert.symbol.equals(normalizedActive, ignoreCase = true)
+            if (isSignalOrTrade && !symbolMatches) {
+                return
+            }
+        }
         val eligible = alert.severity == AlertSeverity.CRITICAL ||
             alert.category == AlertCategory.CRITICAL ||
             alert.category == AlertCategory.TRADE

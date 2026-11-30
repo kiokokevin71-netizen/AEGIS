@@ -11,6 +11,28 @@ except ImportError:  # pragma: no cover - optional in bare stdlib test environme
     load_dotenv = None
 
 
+SUPPORTED_INSTRUMENTS = ("XAUUSD", "BTCUSD", "EURUSD", "GBPUSD")
+
+
+def validate_single_instrument(raw: Optional[str]) -> str:
+    text = (raw or "").strip()
+    if not text:
+        raise ValueError(
+            f"Trading instrument cannot be empty. Select exactly one of: {', '.join(SUPPORTED_INSTRUMENTS)}."
+        )
+    if any(sep in text for sep in (",", ";", "|", "/", "\\", " ", "\t", "\n")):
+        raise ValueError(
+            f"Multiple simultaneous or compound instruments ('{text}') are prohibited. "
+            f"Select exactly one of: {', '.join(SUPPORTED_INSTRUMENTS)}."
+        )
+    normalized = text.upper()
+    if normalized not in SUPPORTED_INSTRUMENTS:
+        raise ValueError(
+            f"Unsupported instrument '{text}'. Allowed instruments: {', '.join(SUPPORTED_INSTRUMENTS)}."
+        )
+    return normalized
+
+
 def _parse_bool(val: Optional[str], default: bool) -> bool:
     if val is None or val.strip() == "":
         return default
@@ -40,6 +62,7 @@ class BridgeSettings:
     mt5_password: str = ""
     mt5_path: Optional[str] = None
     operating_mode: str = "DEMO_ONLY"
+    selected_instrument: str = "XAUUSD"
     execution_enabled_default: bool = True
     scanning_enabled_default: bool = True
     auto_execute_signals: bool = True
@@ -62,6 +85,10 @@ class BridgeSettings:
     db_path: str = "aegis_bridge.db"
     log_level: str = "INFO"
 
+    def __post_init__(self) -> None:
+        normalized = validate_single_instrument(self.selected_instrument)
+        object.__setattr__(self, "selected_instrument", normalized)
+
     @classmethod
     def from_env(cls, env_file: Optional[str] = ".env") -> "BridgeSettings":
         if load_dotenv is not None and env_file and os.path.exists(env_file):
@@ -70,6 +97,7 @@ class BridgeSettings:
         login_raw = os.getenv("AEGIS_MT5_LOGIN", "").strip()
         mt5_login = int(login_raw) if login_raw.isdigit() else None
         mt5_path = os.getenv("AEGIS_MT5_PATH", "").strip() or None
+        raw_instrument = os.getenv("AEGIS_SELECTED_INSTRUMENT", "XAUUSD").strip() or "XAUUSD"
 
         return cls(
             host=os.getenv("AEGIS_HOST", "127.0.0.1").strip() or "127.0.0.1",
@@ -81,6 +109,7 @@ class BridgeSettings:
             mt5_password=os.getenv("AEGIS_MT5_PASSWORD", ""),
             mt5_path=mt5_path,
             operating_mode="DEMO_ONLY",  # Enforced during development
+            selected_instrument=validate_single_instrument(raw_instrument),
             execution_enabled_default=_parse_bool(os.getenv("AEGIS_EXECUTION_ENABLED_DEFAULT"), True),
             scanning_enabled_default=_parse_bool(os.getenv("AEGIS_SCANNING_ENABLED_DEFAULT"), True),
             auto_execute_signals=_parse_bool(os.getenv("AEGIS_AUTO_EXECUTE_SIGNALS"), True),

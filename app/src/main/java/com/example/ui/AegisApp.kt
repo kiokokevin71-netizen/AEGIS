@@ -452,6 +452,9 @@ fun AegisApp(
                             onToggleBackgroundMonitoring = { enabled ->
                                 viewModel.setBackgroundMonitoringEnabled(enabled)
                             },
+                            onSelectTradingInstrument = { instrument ->
+                                viewModel.selectTradingInstrument(instrument)
+                            },
                             onOpenDerivSheet = { showConnectSheet = true },
                             onStartScanning = { viewModel.startBridgeScanning() },
                             onStopScanning = { viewModel.stopBridgeScanning() },

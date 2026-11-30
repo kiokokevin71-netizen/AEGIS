@@ -40,10 +40,10 @@ def _make_trending_candles(count: int = 120, now: Optional[int] = None, bullish:
     for i in range(count):
         if i >= count - 2:
             step = 1.2 * sign
-        elif i % 3 == 1:
+        elif i % 2 == 1:
             step = -0.85 * sign
         else:
-            step = 1.05 * sign
+            step = 1.25 * sign
         o = price
         c = price + step
         h = max(o, c) + 0.6
@@ -288,7 +288,12 @@ class FakeMT5Gateway:
     def get_candles(self, broker_symbol: str, timeframe: str, count: int) -> List[CandleSnapshot]:
         if not self.terminal.connected:
             return []
+        if not hasattr(self, "candle_queries"):
+            self.candle_queries = []
+        self.candle_queries.append(broker_symbol)
         rows = self.candles_m1.get(broker_symbol, [])
+        if not rows and broker_symbol in ("BTCUSD", "GBPUSD"):
+            rows = _make_trending_candles(120, int(time.time()), bullish=True)
         return rows[-count:] if rows else []
 
     def get_positions(self) -> List[PositionSnapshot]:
@@ -965,6 +970,129 @@ def test_bridge_default_settings_auto_enable_scan_and_demo_execution_on_startup(
         assert h_live["scanning_enabled"] is True
         assert h_live["execution_enabled"] is False
         assert h_live["is_demo_account"] is False
+
+
+def test_single_instrument_hard_lock_endpoints_isolation_and_safe_switching():
+    tmp_dir = tempfile.mkdtemp(prefix="aegis_lock_http_")
+    db_path = os.path.join(tmp_dir, "lock_http.db")
+    settings = BridgeSettings(
+        bridge_token="super-secret-bridge-token-1234",
+        expected_broker="Deriv.com Limited",
+        execution_enabled_default=False,
+        scanning_enabled_default=False,
+        scan_interval_sec=60.0,
+        db_path=db_path,
+    )
+    gw = FakeMT5Gateway()
+    db = BridgeDatabase(db_path)
+    app = create_app(settings=settings, gateway=gw, db=db)
+
+    with TestClient(app) as client:
+        # 1. Active instrument status & REST quote/signal isolation
+        status_resp = client.get("/instrument", headers=AUTH_HEADER)
+        assert status_resp.status_code == 200
+        status_data = status_resp.json()
+        assert status_data["selected_instrument"] == "XAUUSD"
+        assert status_data["hard_lock_enforced"] is True
+        assert status_data["switch_eligible"] is False  # FakeMT5Gateway starts with open pos + pending order
+
+        assert client.get("/quotes/BTCUSD", headers=AUTH_HEADER).status_code == 403
+        assert client.get("/signals?symbol=EURUSD&scan_now=false", headers=AUTH_HEADER).status_code == 403
+        assert client.get("/signals/history?symbol=GBPUSD", headers=AUTH_HEADER).status_code == 403
+
+        # Reject unselected / multi-symbol ingestion
+        bad_ingest = client.post(
+            "/signals/ingest",
+            headers=AUTH_HEADER,
+            json={
+                "symbol": "BTCUSD",
+                "timeframe": "M1",
+                "direction": "BUY",
+                "entry_price": 94100.0,
+                "stop_loss": 93800.0,
+                "take_profit": 94700.0,
+            },
+        )
+        assert bad_ingest.status_code == 403
+
+        # Reject unselected / multi-symbol switch requests
+        assert client.post("/instrument/select", headers=AUTH_HEADER, json={"instrument": "XAUUSD,BTCUSD"}).status_code == 400
+        assert client.post("/instrument/select", headers=AUTH_HEADER, json={"instrument": "USDJPY"}).status_code == 400
+
+        # Blocked while AEGIS position & pending order remain open (never auto-closes)
+        blocked_switch = client.post("/instrument/select", headers=AUTH_HEADER, json={"instrument": "EURUSD"})
+        assert blocked_switch.status_code == 409
+        assert len(gw.positions) == 1
+        assert len(gw.orders) == 1
+
+        # Reject execution for unselected symbol
+        unselected_exec = client.post(
+            "/orders/execute",
+            headers=AUTH_HEADER,
+            json={"symbol": "BTCUSD", "direction": "BUY", "volume": 0.01, "stop_loss": 93900.0, "take_profit": 94500.0},
+        )
+        assert unselected_exec.status_code == 403
+
+        # Start scanning for XAUUSD only & inspect active feeds
+        gw.candle_queries = []
+        client.post("/control/start", headers=AUTH_HEADER, json={"start_scanning": True, "authorize_demo_execution": False})
+        sigs = client.get("/signals?scan_now=true", headers=AUTH_HEADER).json()
+        assert len(sigs) >= 1
+        assert all(s["symbol"] == "XAUUSD" and s["instrument_lock_generation"] == 1 for s in sigs)
+        assert set(gw.candle_queries) == {"XAUUSD"}
+        old_sig_id = sigs[0]["signal_id"]
+
+        # Clear positions and pending orders cleanly, then switch to BTCUSD
+        gw.positions.clear()
+        gw.orders.clear()
+        with client.websocket_connect("/ws/stream", headers=AUTH_HEADER) as ws:
+            hello = ws.receive_json()
+            assert hello["type"] == "connected"
+            assert hello["data"]["selected_instrument"] == "XAUUSD"
+            assert hello["data"]["instrument_lock_generation"] == 1
+
+            switched = client.post("/instrument/select", headers=AUTH_HEADER, json={"instrument": "BTCUSD"})
+            assert switched.status_code == 200
+            sw_body = switched.json()
+            assert sw_body["selected_instrument"] == "BTCUSD"
+            assert sw_body["instrument_lock_generation"] == 2
+
+            event = ws.receive_json()
+            assert event["type"] == "instrument_changed"
+            assert event["data"]["selected_instrument"] == "BTCUSD"
+
+        # Old XAUUSD signal is archived & excluded from active feed + blocked from detail/execution
+        assert client.get("/signals?scan_now=false", headers=AUTH_HEADER).json() == []
+        archive = client.get("/signals/archive", headers=AUTH_HEADER).json()
+        assert any(item["signal_id"] == old_sig_id and item["archived"] is True for item in archive["items"])
+        assert client.get(f"/signals/{old_sig_id}", headers=AUTH_HEADER).status_code == 403
+
+        # Stale signal rejected even when requesting execution
+        client.post(
+            "/control/start",
+            headers=AUTH_HEADER,
+            json={"start_scanning": True, "authorize_demo_execution": True, "confirmation_phrase": DEMO_AUTH_PHRASE},
+        )
+        stale_exec = client.post(
+            "/orders/execute",
+            headers=AUTH_HEADER,
+            json={
+                "symbol": "BTCUSD",
+                "direction": "BUY",
+                "volume": 0.01,
+                "stop_loss": 93800.0,
+                "take_profit": 94600.0,
+                "signal_id": old_sig_id,
+            },
+        )
+        assert stale_exec.status_code == 403
+
+        # BTCUSD scan succeeds and ignores all other instruments
+        gw.candle_queries = []
+        btc_sigs = client.get("/signals?scan_now=true", headers=AUTH_HEADER).json()
+        assert all(s["symbol"] == "BTCUSD" and s["instrument_lock_generation"] == 2 for s in btc_sigs)
+        assert set(gw.candle_queries) == {"BTCUSD"}
+
 
 
 

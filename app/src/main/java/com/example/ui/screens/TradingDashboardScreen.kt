@@ -45,6 +45,7 @@ import androidx.compose.ui.unit.dp
 import com.example.domain.model.ConnectionStatus
 import com.example.domain.model.OpenPosition
 import com.example.domain.model.SignalDirection
+import com.example.domain.model.normalizeSupportedInstrument
 import com.example.domain.quant.Indicators
 import com.example.ui.AegisUiState
 import com.example.ui.components.AegisGlassCard
@@ -82,10 +83,12 @@ fun TradingDashboard(
     BackHandler(onBack = onBack)
 
     val isConnected = state.account.connectionStatus == ConnectionStatus.CONNECTED
+    val activeInstrument = normalizeSupportedInstrument(state.account.selectedInstrument)
+        ?: normalizeSupportedInstrument(state.config.mt5Symbol)
+        ?: "XAUUSD"
 
-    val xauPositions = state.openPositions.filter { pos ->
-        pos.symbol.contains("XAU", ignoreCase = true) ||
-            pos.symbol.contains("GOLD", ignoreCase = true)
+    val lockedPositions = state.openPositions.filter { pos ->
+        normalizeSupportedInstrument(pos.symbol) == activeInstrument
     }
 
     LazyColumn(
@@ -186,10 +189,11 @@ fun TradingDashboard(
             )
         }
 
-        // Card 4: Active XAUUSD Positions
+        // Card 4: Active Locked Instrument Positions
         item {
             ActiveXauUsdPositionsCard(
-                positions = xauPositions,
+                activeInstrument = activeInstrument,
+                positions = lockedPositions,
                 totalAccountPositions = state.openPositions.size,
                 isConnected = isConnected,
                 canCloseDemo = state.account.isVirtual,
@@ -390,11 +394,31 @@ private fun RealTimeBalanceCard(
                         showDot = false
                     )
                 }
+                acc.marginLevel?.takeIf { it > 0.0 }?.let { ml ->
+                    StatusPillBadge(
+                        text = "Margin ${String.format(Locale.US, "%.0f%%", ml)}",
+                        accentColor = AegisCyan,
+                        showDot = false
+                    )
+                }
             }
 
             Spacer(modifier = Modifier.height(12.dp))
             HorizontalDivider(color = AegisBorderSubtle)
             Spacer(modifier = Modifier.height(12.dp))
+
+            val liveFloating = if (
+                acc.equity != null &&
+                acc.balance != null &&
+                abs(acc.floatingPnl) < 1e-9 &&
+                abs(acc.equity - acc.balance) > 1e-9
+            ) {
+                acc.equity - acc.balance
+            } else {
+                acc.floatingPnl
+            }
+            val floatSign = if (liveFloating >= 0.0) "+" else "-"
+            val floatColor = if (liveFloating >= 0.0) AegisEmerald else AegisCrimson
 
             Row(
                 modifier = Modifier.fillMaxWidth(),
@@ -413,14 +437,12 @@ private fun RealTimeBalanceCard(
                     modifier = Modifier.weight(1f)
                 )
                 MetricTile(
-                    label = "MARGIN LVL",
-                    value = acc.marginLevel?.takeIf { it > 0 }?.let { String.format(Locale.US, "%.0f%%", it) } ?: run {
-                        val daily = acc.dailyPnl ?: 0.0
-                        val dailySign = if (daily >= 0) "+" else "-"
-                        "$dailySign$${String.format(Locale.US, "%.2f", abs(daily))}"
-                    },
-                    valueColor = if ((acc.dailyPnl ?: 0.0) >= 0) AegisEmerald else AegisCrimson,
-                    modifier = Modifier.weight(1f)
+                    label = "FLOATING P/L",
+                    value = "$floatSign$${String.format(Locale.US, "%.2f", abs(liveFloating))}",
+                    valueColor = floatColor,
+                    modifier = Modifier
+                        .weight(1f)
+                        .testTag("realtime_floating_pnl_tile")
                 )
             }
         }
@@ -491,6 +513,7 @@ private fun PendingOrdersCard(
 
 @Composable
 private fun ActiveXauUsdPositionsCard(
+    activeInstrument: String,
     positions: List<OpenPosition>,
     totalAccountPositions: Int,
     isConnected: Boolean,
@@ -522,7 +545,7 @@ private fun ActiveXauUsdPositionsCard(
                     modifier = Modifier.size(20.dp)
                 )
                 Text(
-                    text = "Active XAUUSD Positions",
+                    text = "Active $activeInstrument Positions",
                     style = MaterialTheme.typography.titleMedium,
                     color = AegisTextPrimary
                 )
@@ -538,7 +561,7 @@ private fun ActiveXauUsdPositionsCard(
 
         if (!isConnected) {
             Text(
-                text = "DISCONNECTED — Connect your account to stream open XAUUSD positions.",
+                text = "DISCONNECTED — Connect your account to stream open $activeInstrument positions.",
                 style = MaterialTheme.typography.bodyMedium,
                 color = AegisTextSecondary
             )
@@ -553,15 +576,15 @@ private fun ActiveXauUsdPositionsCard(
             ) {
                 Column(verticalArrangement = Arrangement.spacedBy(4.dp)) {
                     Text(
-                        text = "0 ACTIVE XAUUSD POSITIONS",
+                        text = "0 ACTIVE $activeInstrument POSITIONS",
                         style = MaterialTheme.typography.labelLarge,
                         color = AegisTextSecondary
                     )
                     Text(
                         text = if (totalAccountPositions > 0) {
-                            "$totalAccountPositions non-XAUUSD contract(s) open in Portfolio."
+                            "$totalAccountPositions non-$activeInstrument contract(s) open in Portfolio."
                         } else {
-                            "No open XAUUSD exposure. Risk Governor ready."
+                            "No open $activeInstrument exposure. Risk Governor ready."
                         },
                         style = MaterialTheme.typography.bodySmall,
                         color = AegisTextMuted
@@ -575,7 +598,7 @@ private fun ActiveXauUsdPositionsCard(
                 verticalAlignment = Alignment.CenterVertically
             ) {
                 Text(
-                    text = "Net XAUUSD Floating P/L",
+                    text = "Net $activeInstrument Floating P/L",
                     style = MaterialTheme.typography.bodySmall,
                     color = AegisTextSecondary
                 )

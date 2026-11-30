@@ -79,8 +79,10 @@ import androidx.compose.ui.unit.dp
 import com.example.domain.model.BridgeConnectionState
 import com.example.domain.model.BridgeOperatingState
 import com.example.domain.model.ConnectionStatus
+import com.example.domain.model.SUPPORTED_TRADING_INSTRUMENTS
 import com.example.domain.model.ScannedSignal
 import com.example.domain.model.SignalDirection
+import com.example.domain.model.normalizeSupportedInstrument
 import com.example.ui.AegisUiState
 import com.example.ui.components.AegisGlassCard
 import com.example.ui.components.StatusPillBadge
@@ -99,8 +101,6 @@ import com.example.ui.theme.AegisTextPrimary
 import com.example.ui.theme.AegisTextSecondary
 import com.example.util.DateFormatters
 import java.util.Locale
-
-private val SCAN_SYMBOL_PRESETS = listOf("XAUUSD", "EURUSD", "GBPUSD", "BTCUSD")
 
 @Composable
 fun SettingsScreen(
@@ -132,17 +132,30 @@ fun SettingsScreen(
     onSignOut: (() -> Unit)? = null,
     onReconnectBridge: () -> Unit = {},
     onToggleBackgroundMonitoring: (Boolean) -> Unit = {},
+    onSelectTradingInstrument: (String) -> Unit = {},
     modifier: Modifier = Modifier
 ) {
     val context = LocalContext.current
     val cfg = state.config
     val acc = state.account
     val isConnected = acc.connectionStatus == ConnectionStatus.CONNECTED
+    val activeInstrument = normalizeSupportedInstrument(acc.selectedInstrument)
+        ?: normalizeSupportedInstrument(cfg.mt5Symbol)
+        ?: "XAUUSD"
+    val activeLockGen = acc.instrumentLockGeneration
+        .coerceAtLeast(cfg.instrumentLockGeneration)
+        .coerceAtLeast(1)
+    val activeScannedSignals = remember(state.scannedSignals, activeInstrument, activeLockGen) {
+        state.scannedSignals.filter { sig ->
+            !sig.archived &&
+                normalizeSupportedInstrument(sig.symbol) == activeInstrument &&
+                sig.instrumentLockGeneration == activeLockGen
+        }
+    }
 
     var mt5Login by remember { mutableStateOf(cfg.mt5Login) }
     var mt5Broker by remember { mutableStateOf(cfg.mt5Broker.ifBlank { "Deriv.com Limited" }) }
     var mt5Server by remember { mutableStateOf(cfg.mt5Server) }
-    var mt5Symbol by remember { mutableStateOf(cfg.mt5Symbol) }
     var mt5LotText by remember { mutableStateOf(String.format(Locale.US, "%.2f", cfg.mt5LotSize)) }
     var bridgeUrl by remember { mutableStateOf(cfg.bridgeBaseUrl) }
     var bridgeToken by remember { mutableStateOf(cfg.bridgeAuthToken) }
@@ -159,7 +172,6 @@ fun SettingsScreen(
         cfg.mt5Login,
         cfg.mt5Broker,
         cfg.mt5Server,
-        cfg.mt5Symbol,
         cfg.mt5LotSize,
         cfg.bridgeBaseUrl,
         cfg.bridgeAuthToken,
@@ -168,7 +180,6 @@ fun SettingsScreen(
         if (mt5Login.isBlank() && cfg.mt5Login.isNotBlank()) mt5Login = cfg.mt5Login
         if (mt5Broker.isBlank() && cfg.mt5Broker.isNotBlank()) mt5Broker = cfg.mt5Broker
         if (mt5Server.isBlank() && cfg.mt5Server.isNotBlank()) mt5Server = cfg.mt5Server
-        if (mt5Symbol.isBlank() && cfg.mt5Symbol.isNotBlank()) mt5Symbol = cfg.mt5Symbol
         if (bridgeUrl.isBlank() && cfg.bridgeBaseUrl.isNotBlank()) bridgeUrl = cfg.bridgeBaseUrl
         if (bridgeToken.isBlank() && cfg.bridgeAuthToken.isNotBlank()) bridgeToken = cfg.bridgeAuthToken
         if (webhookUrl.isBlank() && cfg.signalWebhookUrl.isNotBlank()) webhookUrl = cfg.signalWebhookUrl
@@ -457,7 +468,7 @@ fun SettingsScreen(
                                 mt5Login,
                                 mt5Broker,
                                 mt5Server,
-                                mt5Symbol,
+                                activeInstrument,
                                 parsedLot,
                                 bridgeUrl,
                                 bridgeToken
@@ -680,48 +691,6 @@ fun SettingsScreen(
                     )
                 }
 
-                Spacer(modifier = Modifier.height(10.dp))
-
-                Text(
-                    text = "Primary Market Instrument",
-                    style = MaterialTheme.typography.labelSmall,
-                    color = AegisTextMuted
-                )
-                Spacer(modifier = Modifier.height(6.dp))
-                Row(
-                    modifier = Modifier
-                        .fillMaxWidth()
-                        .horizontalScroll(rememberScrollState()),
-                    horizontalArrangement = Arrangement.spacedBy(8.dp)
-                ) {
-                    SCAN_SYMBOL_PRESETS.forEach { sym ->
-                        FilterChip(
-                            selected = mt5Symbol.equals(sym, ignoreCase = true),
-                            onClick = { mt5Symbol = sym },
-                            label = { Text(sym, style = MaterialTheme.typography.labelSmall) },
-                            colors = FilterChipDefaults.filterChipColors(
-                                selectedContainerColor = AegisPanelElevated,
-                                selectedLabelColor = AegisCyan
-                            )
-                        )
-                    }
-                }
-
-                Spacer(modifier = Modifier.height(6.dp))
-
-                OutlinedTextField(
-                    value = mt5Symbol,
-                    onValueChange = { mt5Symbol = it.uppercase(Locale.US) },
-                    label = { Text("Active MT5 Symbol") },
-                    placeholder = { Text("XAUUSD") },
-                    leadingIcon = { Icon(Icons.Default.CandlestickChart, contentDescription = null, tint = AegisGold) },
-                    singleLine = true,
-                    colors = fieldColors,
-                    modifier = Modifier
-                        .fillMaxWidth()
-                        .testTag("mt5_symbol_input")
-                )
-
                 Spacer(modifier = Modifier.height(6.dp))
                 TextButton(
                     onClick = onOpenDerivSheet,
@@ -733,6 +702,128 @@ fun SettingsScreen(
                         text = "Prefer Deriv WebSocket API? Configure here",
                         style = MaterialTheme.typography.labelSmall,
                         color = AegisCyan
+                    )
+                }
+            }
+        }
+
+        // 1c. Single-Instrument Hard Lock Selector & Status
+        item {
+            val diag = state.bridgeDiagnostics
+            val brokerSym = diag?.selectedBrokerSymbol ?: acc.selectedBrokerSymbol ?: "--"
+            val instAvail = when {
+                !isConnected -> "OFFLINE"
+                diag?.selectedInstrumentAvailable ?: acc.selectedInstrumentAvailable -> "AVAILABLE"
+                else -> "UNAVAILABLE"
+            }
+            val scanStatus = if (isConnected && (acc.scanningEnabled || cfg.chartScannerEnabled)) "ACTIVE" else "PAUSED"
+            val execStatus = if (isConnected && acc.executionEnabled && acc.isVirtual && acc.brokerVerified) "ACTIVE" else "DISABLED"
+            val openForInst = diag?.openPositionsForInstrument ?: acc.openPositionsForInstrument
+            val pendingIntents = diag?.pendingExecutionIntents ?: acc.pendingExecutionIntents
+            val switchEligible = diag?.switchEligible ?: acc.switchEligible
+            val switchBlockedReason = diag?.switchBlockedReason ?: acc.switchBlockedReason
+            val switchStatus = when {
+                !isConnected -> "BLOCKED (Bridge disconnected)"
+                switchEligible -> "ELIGIBLE"
+                else -> "BLOCKED: ${switchBlockedReason ?: "Open positions or pending intents"}"
+            }
+
+            AegisGlassCard(
+                highlighted = true,
+                modifier = Modifier
+                    .fillMaxWidth()
+                    .testTag("mt5_instrument_hard_lock_section")
+            ) {
+                Row(
+                    modifier = Modifier.fillMaxWidth(),
+                    horizontalArrangement = Arrangement.SpaceBetween,
+                    verticalAlignment = Alignment.CenterVertically
+                ) {
+                    Row(
+                        verticalAlignment = Alignment.CenterVertically,
+                        horizontalArrangement = Arrangement.spacedBy(6.dp),
+                        modifier = Modifier.weight(1f)
+                    ) {
+                        Icon(Icons.Default.CandlestickChart, contentDescription = null, tint = AegisGold, modifier = Modifier.size(16.dp))
+                        Text(
+                            text = "Trading Instrument Hard Lock",
+                            style = MaterialTheme.typography.titleSmall,
+                            color = AegisTextPrimary
+                        )
+                    }
+                    StatusPillBadge(
+                        text = if (acc.hardLockEnforced) "ENFORCED" else "BYPASSED",
+                        accentColor = if (acc.hardLockEnforced) AegisEmerald else AegisCrimson,
+                        showDot = false
+                    )
+                }
+                Spacer(modifier = Modifier.height(2.dp))
+                Text(
+                    text = "One active instrument only. Close positions & clear intents to switch.",
+                    style = MaterialTheme.typography.labelSmall,
+                    color = AegisTextMuted
+                )
+                Spacer(modifier = Modifier.height(4.dp))
+                Row(
+                    modifier = Modifier
+                        .fillMaxWidth()
+                        .horizontalScroll(rememberScrollState()),
+                    horizontalArrangement = Arrangement.spacedBy(8.dp)
+                ) {
+                    SUPPORTED_TRADING_INSTRUMENTS.forEach { sym ->
+                        val isSelected = activeInstrument.equals(sym, ignoreCase = true)
+                        FilterChip(
+                            selected = isSelected,
+                            onClick = {
+                                if (!isSelected) {
+                                    onSelectTradingInstrument(sym)
+                                }
+                            },
+                            label = { Text(sym, style = MaterialTheme.typography.labelSmall) },
+                            colors = FilterChipDefaults.filterChipColors(
+                                selectedContainerColor = AegisPanelElevated,
+                                selectedLabelColor = AegisCyan
+                            ),
+                            border = FilterChipDefaults.filterChipBorder(
+                                enabled = true,
+                                selected = isSelected,
+                                borderColor = AegisBorderSubtle,
+                                selectedBorderColor = AegisCyan
+                            ),
+                            modifier = Modifier.testTag("instrument_chip_$sym")
+                        )
+                    }
+                }
+
+                Spacer(modifier = Modifier.height(4.dp))
+                Column(
+                    modifier = Modifier
+                        .fillMaxWidth()
+                        .clip(RoundedCornerShape(10.dp))
+                        .background(AegisInsetPanel)
+                        .border(1.dp, AegisBorderSubtle, RoundedCornerShape(10.dp))
+                        .padding(horizontal = 8.dp, vertical = 6.dp)
+                        .testTag("settings_instrument_lock_card")
+                ) {
+                    DiagnosticRow("Selected Instrument", "$activeInstrument (Lock Gen #$activeLockGen)")
+                    DiagnosticRow("Hard-Lock Status", if (acc.hardLockEnforced) "ENFORCED" else "BYPASSED")
+                    DiagnosticRow("Current Broker Symbol", brokerSym)
+                    DiagnosticRow("MT5 Instrument Availability", instAvail)
+                    DiagnosticRow("Active Scanning Status", scanStatus)
+                    DiagnosticRow("Automatic Execution Status", execStatus)
+                    DiagnosticRow("Open Positions ($activeInstrument)", "$openForInst")
+                    DiagnosticRow("Pending Execution Intents", "$pendingIntents")
+                    DiagnosticRow("Switch Eligibility", switchStatus)
+                }
+
+                state.instrumentSwitchFeedback?.let { fb ->
+                    Spacer(modifier = Modifier.height(6.dp))
+                    val ok = fb.startsWith("Hard-locked", ignoreCase = true) || fb.startsWith("Locked", ignoreCase = true)
+                    Text(
+                        text = fb,
+                        style = MaterialTheme.typography.labelSmall,
+                        color = if (ok) AegisEmerald else AegisGold,
+                        modifier = Modifier.testTag("instrument_switch_feedback")
                     )
                 }
             }
@@ -953,7 +1044,7 @@ fun SettingsScreen(
                             color = AegisTextPrimary
                         )
                         Text(
-                            text = "Analyzes live MT5 ${state.quote.symbol} candles without placing trades unless Demo Exec is enabled.",
+                            text = "Analyzes live MT5 $activeInstrument candles alone without placing trades unless Demo Exec is enabled.",
                             style = MaterialTheme.typography.bodySmall,
                             color = AegisTextSecondary
                         )
@@ -1066,14 +1157,14 @@ fun SettingsScreen(
 
                     OutlinedButton(
                         onClick = {
-                            val latest = state.scannedSignals.firstOrNull()
+                            val latest = activeScannedSignals.firstOrNull()
                             if (latest != null) {
                                 shareTextIntent(context, onFormatSignalShareText(latest))
                             } else {
-                                scanFeedback = "No scanned signal yet. Tap Scan Chart Now while connected."
+                                scanFeedback = "No scanned signal for $activeInstrument yet. Tap Scan Chart Now while connected."
                             }
                         },
-                        enabled = state.scannedSignals.isNotEmpty(),
+                        enabled = activeScannedSignals.isNotEmpty(),
                         border = BorderStroke(1.dp, AegisBorderGlow),
                         shape = RoundedCornerShape(10.dp),
                         modifier = Modifier
@@ -1098,16 +1189,16 @@ fun SettingsScreen(
             }
         }
 
-        // 5. Scanned Signals History & Per-Signal Share
+        // 5. Scanned Signals History & Per-Signal Share (Isolated to Active Locked Instrument)
         item {
             Text(
-                text = "Scanned MT5 Chart Signals (${state.scannedSignals.size})",
+                text = "Scanned MT5 Chart Signals (${activeScannedSignals.size})",
                 style = MaterialTheme.typography.titleMedium,
                 color = AegisTextPrimary
             )
         }
 
-        if (state.scannedSignals.isEmpty()) {
+        if (activeScannedSignals.isEmpty()) {
             item {
                 Box(
                     modifier = Modifier
@@ -1119,9 +1210,9 @@ fun SettingsScreen(
                 ) {
                     Text(
                         text = if (isConnected) {
-                            "Monitoring live ${state.quote.symbol} candles. Tap \"Scan Chart Now\" for an immediate multi-agent snapshot."
+                            "Monitoring live $activeInstrument candles. Tap \"Scan Chart Now\" for an immediate multi-agent snapshot."
                         } else {
-                            "DISCONNECTED • Connect your Windows MT5 Bridge above to scan live charts."
+                            "DISCONNECTED • Connect your Windows MT5 Bridge above to scan live $activeInstrument charts."
                         },
                         style = MaterialTheme.typography.bodySmall,
                         color = AegisTextSecondary
@@ -1130,7 +1221,7 @@ fun SettingsScreen(
             }
         } else {
             itemsIndexed(
-                items = state.scannedSignals,
+                items = activeScannedSignals,
                 key = { _, sig -> sig.id }
             ) { index, sig ->
                 ScannedSignalItemCard(
@@ -1150,11 +1241,17 @@ private fun DiagnosticRow(label: String, value: String) {
     Row(
         modifier = Modifier
             .fillMaxWidth()
-            .padding(vertical = 3.dp),
+            .padding(vertical = 1.dp),
         horizontalArrangement = Arrangement.SpaceBetween
     ) {
-        Text(text = label, style = MaterialTheme.typography.labelSmall, color = AegisTextMuted)
-        Spacer(modifier = Modifier.width(12.dp))
+        Text(
+            text = label,
+            style = MaterialTheme.typography.labelSmall,
+            color = AegisTextMuted,
+            maxLines = 1,
+            overflow = TextOverflow.Ellipsis
+        )
+        Spacer(modifier = Modifier.width(8.dp))
         Text(
             text = value,
             style = MaterialTheme.typography.labelSmall,
