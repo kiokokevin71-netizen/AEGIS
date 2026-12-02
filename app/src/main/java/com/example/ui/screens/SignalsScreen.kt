@@ -1,7 +1,6 @@
 package com.example.ui.screens
 
 import android.content.Context
-import android.content.Intent
 import androidx.compose.foundation.BorderStroke
 import androidx.compose.foundation.background
 import androidx.compose.foundation.border
@@ -54,6 +53,7 @@ import androidx.compose.ui.res.stringResource
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
 import com.example.R
+import com.example.util.PriceFormatters
 import com.example.domain.model.ConnectionStatus
 import com.example.domain.model.ScannedSignal
 import com.example.domain.model.SignalDirection
@@ -566,15 +566,15 @@ private fun SignalWindowCard(
         ) {
             MetricMiniCell(
                 label = "Entry",
-                value = if (signal.entryPrice > 0.0) String.format(Locale.US, "%.2f", signal.entryPrice) else unavailable
+                value = if (signal.entryPrice > 0.0) PriceFormatters.formatPrice(signal.entryPrice, signal.symbol) else unavailable
             )
             MetricMiniCell(
                 label = "Stop Loss",
-                value = signal.stopLoss?.let { String.format(Locale.US, "%.2f", it) } ?: unavailable
+                value = signal.stopLoss?.let { PriceFormatters.formatPrice(it, signal.symbol) } ?: unavailable
             )
             MetricMiniCell(
                 label = "Take Profit",
-                value = signal.takeProfit?.let { String.format(Locale.US, "%.2f", it) } ?: unavailable
+                value = signal.takeProfit?.let { PriceFormatters.formatPrice(it, signal.symbol) } ?: unavailable
             )
             MetricMiniCell(
                 label = "R:R",
@@ -669,12 +669,10 @@ fun signalStatusColor(status: SignalStatus): Color {
 }
 
 private fun shareSignalIntent(context: Context, text: String) {
-    val sendIntent = Intent(Intent.ACTION_SEND).apply {
-        putExtra(Intent.EXTRA_TEXT, text)
-        putExtra(Intent.EXTRA_SUBJECT, "AEGIS MT5 Signal")
-        type = "text/plain"
-    }
-    val chooser = Intent.createChooser(sendIntent, "Share MT5 Trading Signal")
-    chooser.addFlags(Intent.FLAG_ACTIVITY_NEW_TASK)
-    context.startActivity(chooser)
+    PriceFormatters.shareTextSafe(
+        context = context,
+        text = text,
+        subject = "AEGIS MT5 Signal",
+        chooserTitle = "Share MT5 Trading Signal"
+    )
 }

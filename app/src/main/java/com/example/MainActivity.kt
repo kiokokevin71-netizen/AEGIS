@@ -61,7 +61,7 @@ class MainActivity : ComponentActivity() {
                 LaunchedEffect(Unit) {
                     if (authRepository.currentUser() == null) {
                         isCheckingAuth = true
-                        authRepository.attemptAutoSignIn()
+                        authRepository.attemptAutoSignIn(this@MainActivity)
                         isCheckingAuth = false
                     } else {
                         isCheckingAuth = false

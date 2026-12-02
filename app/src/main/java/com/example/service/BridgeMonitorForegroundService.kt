@@ -10,6 +10,7 @@ import android.content.Intent
 import android.content.pm.ServiceInfo
 import android.os.Build
 import android.os.IBinder
+import android.util.Log
 import androidx.core.app.NotificationCompat
 import androidx.core.content.ContextCompat
 import com.example.AegisApplication
@@ -32,6 +33,7 @@ import kotlinx.coroutines.launch
 class BridgeMonitorForegroundService : Service() {
 
     companion object {
+        private const val TAG = "BridgeMonitorFGS"
         const val CHANNEL_ID = "aegis_bridge_monitor"
         const val NOTIFICATION_ID = 4108
         const val ACTION_START = "com.example.action.START_BRIDGE_MONITOR"
@@ -42,7 +44,11 @@ class BridgeMonitorForegroundService : Service() {
             val intent = Intent(context, BridgeMonitorForegroundService::class.java).apply {
                 action = ACTION_START
             }
-            ContextCompat.startForegroundService(context, intent)
+            runCatching {
+                ContextCompat.startForegroundService(context, intent)
+            }.onFailure { err ->
+                Log.w(TAG, "Unable to start foreground bridge monitor service", err)
+            }
         }
 
         fun stop(context: Context) {
@@ -50,6 +56,7 @@ class BridgeMonitorForegroundService : Service() {
                 action = ACTION_STOP
             }
             runCatching { context.stopService(intent) }
+                .onFailure { err -> Log.w(TAG, "Unable to stop foreground bridge monitor service", err) }
         }
     }
 
@@ -61,37 +68,51 @@ class BridgeMonitorForegroundService : Service() {
         ensureChannel()
     }
 
-    override fun onStartCommand(intent: Intent?, flags: Int, startId: Int): Int {
-        when (intent?.action) {
-            ACTION_STOP -> {
-                stopForeground(STOP_FOREGROUND_REMOVE)
-                stopSelf()
-                return START_NOT_STICKY
+    private fun promoteForegroundSafe(notification: Notification): Boolean {
+        return runCatching {
+            if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.Q) {
+                startForeground(
+                    NOTIFICATION_ID,
+                    notification,
+                    ServiceInfo.FOREGROUND_SERVICE_TYPE_DATA_SYNC
+                )
+            } else {
+                startForeground(NOTIFICATION_ID, notification)
             }
-            ACTION_RECONNECT -> {
-                val app = application as? AegisApplication
-                app?.bridgeConnectionManager?.manualReconnect()
-            }
-        }
+            true
+        }.onFailure { err ->
+            Log.w(TAG, "startForeground rejected by system", err)
+        }.getOrDefault(false)
+    }
 
+    override fun onStartCommand(intent: Intent?, flags: Int, startId: Int): Int {
         val app = application as? AegisApplication
         val initialSnapshot = app?.bridgeConnectionManager?.snapshot?.value ?: BridgeConnectionSnapshot()
         val notification = buildNotification(initialSnapshot)
-        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.Q) {
-            startForeground(
-                NOTIFICATION_ID,
-                notification,
-                ServiceInfo.FOREGROUND_SERVICE_TYPE_DATA_SYNC
-            )
-        } else {
-            startForeground(NOTIFICATION_ID, notification)
+
+        if (intent?.action == ACTION_STOP) {
+            promoteForegroundSafe(notification)
+            runCatching { stopForeground(STOP_FOREGROUND_REMOVE) }
+            stopSelf(startId)
+            return START_NOT_STICKY
+        }
+
+        if (intent?.action == ACTION_RECONNECT) {
+            app?.bridgeConnectionManager?.manualReconnect()
+        }
+
+        if (!promoteForegroundSafe(notification)) {
+            stopSelf(startId)
+            return START_NOT_STICKY
         }
 
         if (collectorJob == null && app != null) {
             collectorJob = serviceScope.launch {
                 app.bridgeConnectionManager.snapshot.collect { snap ->
                     val mgr = getSystemService(Context.NOTIFICATION_SERVICE) as? NotificationManager
-                    mgr?.notify(NOTIFICATION_ID, buildNotification(snap))
+                    runCatching {
+                        mgr?.notify(NOTIFICATION_ID, buildNotification(snap))
+                    }
                 }
             }
         }

@@ -171,7 +171,27 @@ data class AccountTelemetry(
     val pendingExecutionIntents: Int = 0,
     val switchEligible: Boolean = false,
     val switchBlockedReason: String? = null
-)
+) {
+    fun effectiveFloatingPnl(): Double {
+        val eq = equity
+        val bal = balance
+        return if (
+            eq != null && bal != null &&
+            kotlin.math.abs(floatingPnl) < 1e-9 &&
+            kotlin.math.abs(eq - bal) > 1e-9
+        ) {
+            eq - bal
+        } else {
+            floatingPnl
+        }
+    }
+
+    fun effectiveFloatingPnlPct(): Double {
+        val bal = balance
+        val fp = effectiveFloatingPnl()
+        return if (bal != null && bal > 0.0) (fp / bal) * 100.0 else 0.0
+    }
+}
 
 data class DrawdownSample(
     val timestampMs: Long,

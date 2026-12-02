@@ -406,10 +406,15 @@ class AegisViewModel @JvmOverloads constructor(
     }
 
     fun openSignalDetail(signalId: String) {
+        if (_fetchedSignalDetail.value?.id != signalId) {
+            _fetchedSignalDetail.value = null
+        }
         _selectedSignalId.value = signalId
         viewModelScope.launch {
             repository.loadSignalDetail(signalId).onSuccess { detail ->
-                _fetchedSignalDetail.value = detail
+                if (_selectedSignalId.value == signalId) {
+                    _fetchedSignalDetail.value = detail
+                }
             }
         }
     }

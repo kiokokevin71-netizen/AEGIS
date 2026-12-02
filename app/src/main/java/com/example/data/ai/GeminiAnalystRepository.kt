@@ -12,8 +12,10 @@ import com.example.domain.model.JournalEntry
 import com.example.domain.model.MarketQuote
 import com.example.domain.model.RiskStatus
 import com.example.security.AppCheckDiagnostics
+import com.example.security.fallbackToRecaptchaIfDebugActive
 import com.example.security.inspectAppCheckConfig
 import com.example.security.probeAppCheckToken
+import com.example.util.PriceFormatters
 import com.google.firebase.Firebase
 import com.google.firebase.ai.GenerativeModel
 import com.google.firebase.ai.ai
@@ -100,6 +102,9 @@ class GeminiAnalystRepository(
     private val textClient: GeminiTextStreamClient = FirebaseGeminiTextStreamClient(),
     private val appCheckProbe: (suspend () -> AppCheckDiagnostics?) = {
         context?.let { runCatching { probeAppCheckToken(it, timeoutMs = 8_000L) }.getOrNull() }
+    },
+    private val debugToRecaptchaFallback: () -> Boolean = {
+        context?.let { runCatching { fallbackToRecaptchaIfDebugActive(it) }.getOrDefault(false) } == true
     },
     private val maxRetryAttempts: Int = DEFAULT_MAX_ATTEMPTS,
     private val backoffScheduleMs: List<Long> = DEFAULT_BACKOFF_MS,
@@ -291,24 +296,17 @@ class GeminiAnalystRepository(
             appendLine("Current Timestamp: $nowStr")
             appendLine("Connection Status: ${account.connectionStatus} | Broker: ${account.brokerServer} | Account: ${account.loginId.ifBlank { "NONE" }} (${account.accountTypeLabel})")
             val liveFloating = if (account.connectionStatus == com.example.domain.model.ConnectionStatus.CONNECTED) {
-                val fp = if (
-                    account.equity != null &&
-                    account.balance != null &&
-                    kotlin.math.abs(account.floatingPnl) < 1e-9 &&
-                    kotlin.math.abs(account.equity - account.balance) > 1e-9
-                ) {
-                    account.equity - account.balance
-                } else {
-                    account.floatingPnl
-                }
+                val fp = account.effectiveFloatingPnl()
                 val sign = if (fp >= 0.0) "+" else "-"
                 "$sign${String.format(Locale.US, "%.2f", kotlin.math.abs(fp))}"
             } else {
                 "--"
             }
             appendLine("Balance: ${account.balance?.let { String.format(Locale.US, "%.2f %s", it, account.currency) } ?: "DISCONNECTED"} | Equity: ${account.equity?.let { String.format(Locale.US, "%.2f", it) } ?: "--"} | Floating P/L: $liveFloating")
-            appendLine("Instrument: ${quote.symbol} | Bid: ${quote.bid ?: "NO DATA"} | Ask: ${quote.ask ?: "NO DATA"} | Spread: ${quote.spreadPoints?.toInt() ?: "--"} pts | Regime: ${quote.regime.label}")
-            appendLine("Indicators: ATR(14)=${quote.atr14?.let { String.format(Locale.US, "%.2f", it) } ?: "--"}, RSI(14)=${quote.rsi14?.let { String.format(Locale.US, "%.1f", it) } ?: "--"}, EMA9=${quote.ema9?.let { String.format(Locale.US, "%.2f", it) } ?: "--"}, EMA21=${quote.ema21?.let { String.format(Locale.US, "%.2f", it) } ?: "--"}")
+            val bidStr = quote.bid?.let { PriceFormatters.formatPrice(it, quote.symbol, quote.pipSize) } ?: "NO DATA"
+            val askStr = quote.ask?.let { PriceFormatters.formatPrice(it, quote.symbol, quote.pipSize) } ?: "NO DATA"
+            appendLine("Instrument: ${quote.symbol} | Bid: $bidStr | Ask: $askStr | Spread: ${quote.spreadPoints?.toInt() ?: "--"} pts | Regime: ${quote.regime.label}")
+            appendLine("Indicators: ATR(14)=${PriceFormatters.formatAtr(quote.atr14, quote.symbol, quote.pipSize)}, RSI(14)=${quote.rsi14?.let { String.format(Locale.US, "%.1f", it) } ?: "--"}, EMA9=${PriceFormatters.formatPrice(quote.ema9, quote.symbol, quote.pipSize)}, EMA21=${PriceFormatters.formatPrice(quote.ema21, quote.symbol, quote.pipSize)}")
             appendLine("Coordinator Decision: ${coordinator.action.label} (${(coordinator.confidence * 100).toInt()}%) — ${coordinator.consensusSummary}")
             appendLine("Risk Governor: ${riskStatus.governorStatus} | Open Risk: ${String.format(Locale.US, "%.2f%%", riskStatus.openRiskPct)} | Daily DD: ${String.format(Locale.US, "%.2f%%", riskStatus.dailyDrawdownPct)} | Veto: ${riskStatus.vetoReason ?: "None"}")
             appendLine("Adaptive Stop Engine: ${stopTelemetry.volatilityState} (${stopTelemetry.adaptiveMultiplier}x ATR) | Locked Profit: $${String.format(Locale.US, "%.2f", stopTelemetry.lockedProfitUsd)}")
@@ -360,12 +358,12 @@ class GeminiAnalystRepository(
 
         val accumulated = StringBuilder()
         var attempt = 1
+        var recoveredFromDebugAppCheck = false
         while (attempt <= totalAttempts) {
             emit(AiInsightState.Loading)
             accumulated.clear()
 
-            var attemptError: Throwable? = null
-            try {
+            val err: Throwable = try {
                 withTimeout(REQUEST_TIMEOUT_MS) {
                     textClient.streamText(prompt).collect { piece ->
                         if (piece.isNotEmpty()) {
@@ -382,7 +380,6 @@ class GeminiAnalystRepository(
                             attemptsMade = attempt
                         )
                     )
-                    return@flow
                 } else {
                     Log.w(TAG, "Gemini returned empty text stream on attempt $attempt/$totalAttempts.")
                     emit(
@@ -392,21 +389,30 @@ class GeminiAnalystRepository(
                             isRetryableError = false
                         )
                     )
-                    return@flow
                 }
+                return@flow
             } catch (e: TimeoutCancellationException) {
                 Log.w(TAG, "Gemini analysis timed out (attempt $attempt/$totalAttempts)", e)
-                attemptError = e
+                e
             } catch (e: CancellationException) {
                 throw e
             } catch (e: VirtualMachineError) {
                 throw e
             } catch (e: Throwable) {
                 Log.e(TAG, "Firebase AI analysis failed on attempt $attempt/$totalAttempts: ${buildCauseChain(e)}", e)
-                attemptError = e
+                e
             }
 
-            val err = attemptError ?: break
+            val errLower = buildCauseChain(err).lowercase(Locale.US)
+            if (!recoveredFromDebugAppCheck &&
+                (shouldProbeAppCheck(err) || errLower.contains("too many attempts")) &&
+                debugToRecaptchaFallback()
+            ) {
+                recoveredFromDebugAppCheck = true
+                Log.w(TAG, "Recovered from DebugAppCheckProviderFactory by switching to RecaptchaAppCheckProviderFactory; retrying Gemini request.")
+                continue
+            }
+
             val retryable = isRetryableError(err)
             if (retryable && attempt < totalAttempts) {
                 val delayMs = if (backoffScheduleMs.isNotEmpty()) {
@@ -436,7 +442,6 @@ class GeminiAnalystRepository(
                 }
                 attempt++
             } else {
-                val errLower = buildCauseChain(err).lowercase(Locale.US)
                 val appCheckDiag = when {
                     errLower.contains("too many attempts") -> {
                         // Do not fire getAppCheckToken(false) again while rate-limited; inspect local config only.

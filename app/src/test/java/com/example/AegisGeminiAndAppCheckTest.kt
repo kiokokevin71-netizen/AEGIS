@@ -15,6 +15,7 @@ import com.example.domain.model.MarketQuote
 import com.example.domain.model.RiskStatus
 import com.example.domain.model.SignalDirection
 import com.example.security.AppCheckDiagnostics
+import com.example.security.clearStoredDebugSecret
 import com.example.security.configureAppCheck
 import com.example.security.inspectAppCheckConfig
 import com.google.firebase.FirebaseApp
@@ -53,6 +54,7 @@ class AegisGeminiAndAppCheckTest {
                     .build()
             )
         }
+        clearStoredDebugSecret(context, alsoClearAppCheckCache = true)
     }
 
     private fun sampleAccount() = AccountTelemetry(
@@ -413,5 +415,74 @@ class AegisGeminiAndAppCheckTest {
         assertFalse(networkProbeCalled)
         assertTrue(err.message.contains("Too many attempts"))
         assertTrue(err.message.contains("RecaptchaAppCheckProviderFactory"))
+    }
+
+    @Test
+    fun `clearStoredDebugSecret deletes multiple debug store prefs files and keeps Recaptcha active on repeated configure`() {
+        val dataDir = context.applicationInfo.dataDir
+        val prefsDir = java.io.File(dataDir, "shared_prefs").apply { mkdirs() }
+        val staleFile = java.io.File(prefsDir, "com.google.firebase.appcheck.debug.store.legacy-app-key.xml")
+        context.getSharedPreferences("com.google.firebase.appcheck.debug.store.legacy-app-key", Context.MODE_PRIVATE)
+            .edit().putString("com.google.firebase.appcheck.debug.DEBUG_SECRET", "stale-legacy-uuid").commit()
+        assertTrue(staleFile.exists())
+
+        configureAppCheck(context, null)
+        configureAppCheck(context, null)
+
+        val diag = inspectAppCheckConfig(context)
+        assertEquals("RecaptchaAppCheckProviderFactory", diag.providerName)
+        assertFalse(diag.hasDebugSecretStored)
+        assertFalse(staleFile.exists())
+    }
+
+    @Test
+    fun `same-install subsequent launch preserves harness debug token while foreign signature resets to Recaptcha`() {
+        val secret = "harness-debug-token-9999"
+        configureAppCheck(context, Intent().putExtra("FIREBASE_APPCHECK_DEBUG_TOKEN", secret))
+        assertEquals("DebugAppCheckProviderFactory", inspectAppCheckConfig(context).providerName)
+
+        // Second launch without extra on same install (e.g., tapping alert notification) keeps Debug provider
+        configureAppCheck(context, Intent())
+        val sameInstallDiag = inspectAppCheckConfig(context)
+        assertEquals("DebugAppCheckProviderFactory", sameInstallDiag.providerName)
+        assertTrue(sameInstallDiag.hasDebugSecretStored)
+
+        // Restored/stale install signature forces wipe and switch to Recaptcha
+        context.getSharedPreferences("aegis_appcheck_meta", Context.MODE_PRIVATE)
+            .edit().putString("explicit_debug_install_signature", "999:999").commit()
+        configureAppCheck(context, null)
+        val foreignDiag = inspectAppCheckConfig(context)
+        assertEquals("RecaptchaAppCheckProviderFactory", foreignDiag.providerName)
+        assertFalse(foreignDiag.hasDebugSecretStored)
+    }
+
+    @Test
+    fun `gemini repository recovers once when debug App Check falls back to Recaptcha`() = runBlocking {
+        var calls = 0
+        var fallbackCalls = 0
+        val repo = GeminiAnalystRepository(
+            context = context,
+            textClient = GeminiTextStreamClient { _ ->
+                flow {
+                    calls++
+                    if (calls == 1) {
+                        throw IllegalStateException("HTTP 403 App Check token error: Too many attempts.")
+                    } else {
+                        emit("Recovered with reCAPTCHA App Check.")
+                    }
+                }
+            },
+            debugToRecaptchaFallback = {
+                fallbackCalls++
+                true
+            },
+            delayFn = {}
+        )
+
+        val states = collectInsight(repo)
+        assertEquals(1, fallbackCalls)
+        assertEquals(2, calls)
+        val success = states.last() as AiInsightState.Success
+        assertEquals("Recovered with reCAPTCHA App Check.", success.text)
     }
 }

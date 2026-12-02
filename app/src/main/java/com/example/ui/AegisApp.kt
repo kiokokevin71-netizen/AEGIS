@@ -25,10 +25,11 @@ import androidx.compose.foundation.shape.CircleShape
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.foundation.verticalScroll
 import androidx.compose.material.icons.Icons
+import androidx.compose.material.icons.automirrored.filled.ListAlt
+import androidx.compose.material.icons.automirrored.outlined.ListAlt
 import androidx.compose.material.icons.filled.AccountBalanceWallet
 import androidx.compose.material.icons.filled.CandlestickChart
 import androidx.compose.material.icons.filled.Dashboard
-import androidx.compose.material.icons.filled.ListAlt
 import androidx.compose.material.icons.filled.Notifications
 import androidx.compose.material.icons.filled.Radar
 import androidx.compose.material.icons.filled.Settings
@@ -37,7 +38,6 @@ import androidx.compose.material.icons.filled.Speed
 import androidx.compose.material.icons.outlined.AccountBalanceWallet
 import androidx.compose.material.icons.outlined.CandlestickChart
 import androidx.compose.material.icons.outlined.Dashboard
-import androidx.compose.material.icons.outlined.ListAlt
 import androidx.compose.material.icons.outlined.Notifications
 import androidx.compose.material.icons.outlined.Radar
 import androidx.compose.material.icons.outlined.Settings
@@ -122,7 +122,7 @@ private enum class AegisDestination(
     RISK("risk", "Risk", "Risk", Icons.Filled.Shield, Icons.Outlined.Shield),
     PORTFOLIO("portfolio", "Portfolio", "Trades", Icons.Filled.AccountBalanceWallet, Icons.Outlined.AccountBalanceWallet),
     ALERTS("alerts", "Alerts", "Alerts", Icons.Filled.Notifications, Icons.Outlined.Notifications),
-    LOGS("logs", "Logs", "Logs", Icons.Filled.ListAlt, Icons.Outlined.ListAlt),
+    LOGS("logs", "Logs", "Logs", Icons.AutoMirrored.Filled.ListAlt, Icons.AutoMirrored.Outlined.ListAlt),
     SETTINGS("settings", "Settings", "Settings", Icons.Filled.Settings, Icons.Outlined.Settings)
 }
 
@@ -521,11 +521,11 @@ private fun AegisTopHeader(
 
     val statusPillLabel = if (isBridgeMode) {
         when (bridgeSnap.state) {
-            BridgeConnectionState.CONNECTED -> if (bridgeSnap.mt5Connected) "CONNECTED" else "BRIDGE OK"
-            BridgeConnectionState.CONNECTING -> "CONNECTING"
-            BridgeConnectionState.RECONNECTING -> "RECONNECTING"
-            BridgeConnectionState.DISCONNECTED -> "DISCONNECTED"
-            BridgeConnectionState.AUTHENTICATION_FAILED -> "AUTH FAILED"
+            BridgeConnectionState.CONNECTED -> if (bridgeSnap.mt5Connected) "MT5" else "BRIDGE"
+            BridgeConnectionState.CONNECTING -> "SYNC"
+            BridgeConnectionState.RECONNECTING -> "RETRY"
+            BridgeConnectionState.DISCONNECTED -> "OFFLINE"
+            BridgeConnectionState.AUTHENTICATION_FAILED -> "AUTH"
         }
     } else {
         when (acc.connectionStatus) {
@@ -541,13 +541,13 @@ private fun AegisTopHeader(
             .fillMaxWidth()
             .background(AegisSurfaceDark.copy(alpha = 0.92f))
             .statusBarsPadding()
-            .padding(horizontal = 12.dp, vertical = 8.dp),
-        horizontalArrangement = Arrangement.SpaceBetween,
+            .padding(horizontal = 10.dp, vertical = 6.dp),
+        horizontalArrangement = Arrangement.spacedBy(4.dp),
         verticalAlignment = Alignment.CenterVertically
     ) {
         Row(
             verticalAlignment = Alignment.CenterVertically,
-            horizontalArrangement = Arrangement.spacedBy(8.dp),
+            horizontalArrangement = Arrangement.spacedBy(6.dp),
             modifier = Modifier
                 .weight(1f)
                 .defaultMinSize(minHeight = 48.dp)
@@ -558,7 +558,7 @@ private fun AegisTopHeader(
         ) {
             Box(
                 modifier = Modifier
-                    .size(34.dp)
+                    .size(30.dp)
                     .clip(CircleShape)
                     .background(AegisPanel)
                     .border(1.dp, AegisBorderGlow, CircleShape),
@@ -570,7 +570,7 @@ private fun AegisTopHeader(
                     color = AegisCyan
                 )
             }
-            Column {
+            Column(modifier = Modifier.weight(1f)) {
                 Text(
                     text = if (isConnected) {
                         acc.fullName.ifBlank { acc.loginId.ifBlank { "AEGIS Account" } }
@@ -586,11 +586,11 @@ private fun AegisTopHeader(
                     text = when {
                         isConnected -> "${acc.brokerServer} • ${acc.loginId}"
                         isBridgeMode && bridgeSnap.state == BridgeConnectionState.CONNECTED && !bridgeSnap.mt5Connected ->
-                            "Bridge connected • MT5 disconnected"
+                            "Bridge OK • MT5 offline"
                         isBridgeMode && bridgeSnap.state == BridgeConnectionState.RECONNECTING ->
-                            "Reconnecting to Windows Bridge..."
+                            "Reconnecting Bridge..."
                         isBridgeMode && bridgeSnap.state == BridgeConnectionState.AUTHENTICATION_FAILED ->
-                            "Bridge auth failed • Update token"
+                            "Auth failed • Check token"
                         else -> "Tap to connect Deriv / MT5"
                     },
                     style = MaterialTheme.typography.labelSmall,
@@ -608,7 +608,7 @@ private fun AegisTopHeader(
             IconButton(
                 onClick = onOpenAlerts,
                 modifier = Modifier
-                    .size(48.dp)
+                    .size(width = 40.dp, height = 48.dp)
                     .testTag("header_alerts_button")
             ) {
                 BadgedBox(
@@ -637,11 +637,11 @@ private fun AegisTopHeader(
             IconButton(
                 onClick = onOpenLogs,
                 modifier = Modifier
-                    .size(48.dp)
+                    .size(width = 40.dp, height = 48.dp)
                     .testTag("header_logs_button")
             ) {
                 Icon(
-                    imageVector = if (isOnLogs) Icons.Filled.ListAlt else Icons.Outlined.ListAlt,
+                    imageVector = if (isOnLogs) Icons.AutoMirrored.Filled.ListAlt else Icons.AutoMirrored.Outlined.ListAlt,
                     contentDescription = "Journal & Backtest Logs",
                     tint = if (isOnLogs) AegisCyan else AegisTextSecondary
                 )

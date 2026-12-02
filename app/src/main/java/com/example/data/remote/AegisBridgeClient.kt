@@ -24,6 +24,7 @@ import com.example.domain.model.StopStage
 import com.example.domain.model.StreamConnectionState
 import com.example.domain.model.normalizeSupportedInstrument
 import com.example.domain.quant.Indicators
+import com.example.util.PriceFormatters
 import okhttp3.Response
 import okhttp3.WebSocket
 import okhttp3.WebSocketListener
@@ -1081,7 +1082,7 @@ class AegisBridgeClient(
                 DerivEventLog(
                     "MT5 Demo Order Executed",
                     "${receipt.direction} ${receipt.volume} ${receipt.brokerSymbol} #${receipt.ticket ?: "--"} @ ${
-                        receipt.filledPrice?.let { String.format(Locale.US, "%.2f", it) } ?: "--"
+                        PriceFormatters.formatPrice(receipt.filledPrice, receipt.brokerSymbol)
                     }"
                 )
             )
@@ -1305,9 +1306,9 @@ class AegisBridgeClient(
                 val rrStr = signal.riskRewardRatio?.let { String.format(Locale.US, "%.2f", it) } ?: "--"
                 val summary = buildString {
                     append("AEGIS MT5 Signal [${signal.id}]: ${signal.direction.label} ${signal.symbol} (${signal.timeframe}) ")
-                    append("@ ${String.format(Locale.US, "%.2f", signal.entryPrice)} | ")
-                    append("SL: ${signal.stopLoss?.let { String.format(Locale.US, "%.2f", it) } ?: "--"} | ")
-                    append("TP: ${signal.takeProfit?.let { String.format(Locale.US, "%.2f", it) } ?: "--"} | ")
+                    append("@ ${PriceFormatters.formatPrice(signal.entryPrice, signal.symbol)} | ")
+                    append("SL: ${PriceFormatters.formatPrice(signal.stopLoss, signal.symbol)} | ")
+                    append("TP: ${PriceFormatters.formatPrice(signal.takeProfit, signal.symbol)} | ")
                     append("R:R: $rrStr | Strategy: ${signal.strategy} | Conf: ${(signal.confidence * 100).toInt()}% | ")
                     append("LockGen: #${signal.instrumentLockGeneration} | ${signal.sourceBroker}")
                 }

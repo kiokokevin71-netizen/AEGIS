@@ -45,6 +45,7 @@ import com.example.ui.theme.AegisTextMuted
 import com.example.ui.theme.AegisTextPrimary
 import com.example.ui.theme.AegisTextSecondary
 import com.example.util.DateFormatters
+import com.example.util.PriceFormatters
 import java.util.Locale
 import kotlin.math.abs
 
@@ -77,7 +78,7 @@ fun buildLastTenExecutedTrades(
 
     openPositions.forEachIndexed { idx, pos ->
         val entryDisplay = when {
-            pos.entryPrice > 0.0 -> String.format(Locale.US, "%,.2f", pos.entryPrice)
+            pos.entryPrice > 0.0 -> PriceFormatters.formatGroupedPrice(pos.entryPrice, pos.symbol)
             pos.volumeOrStake > 0.0 -> "$currency ${String.format(Locale.US, "%.2f", pos.volumeOrStake)}"
             else -> "--"
         }
@@ -107,7 +108,7 @@ fun buildLastTenExecutedTrades(
         }
         val entryDisplay = when {
             trade.entrySpot != null && trade.entrySpot > 0.0 ->
-                String.format(Locale.US, "%,.2f", trade.entrySpot)
+                PriceFormatters.formatGroupedPrice(trade.entrySpot, trade.symbol)
             trade.buyPrice > 0.0 ->
                 String.format(Locale.US, "$%,.2f", trade.buyPrice)
             else -> "--"

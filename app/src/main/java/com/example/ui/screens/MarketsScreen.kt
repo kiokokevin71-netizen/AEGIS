@@ -10,9 +10,11 @@ import androidx.compose.foundation.layout.Spacer
 import androidx.compose.foundation.layout.fillMaxSize
 import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.height
+import androidx.compose.foundation.layout.heightIn
 import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.size
 import androidx.compose.foundation.layout.width
+import androidx.compose.foundation.layout.widthIn
 import androidx.compose.foundation.lazy.LazyColumn
 import androidx.compose.foundation.lazy.rememberLazyListState
 import androidx.compose.foundation.shape.RoundedCornerShape
@@ -33,6 +35,7 @@ import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
 import androidx.compose.ui.platform.testTag
+import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
 import com.example.domain.model.AiInsightState
 import com.example.domain.model.ConnectionStatus
@@ -51,6 +54,7 @@ import com.example.ui.theme.AegisPanelElevated
 import com.example.ui.theme.AegisTextMuted
 import com.example.ui.theme.AegisTextPrimary
 import com.example.ui.theme.AegisTextSecondary
+import com.example.util.PriceFormatters
 import java.text.SimpleDateFormat
 import java.util.Date
 import java.util.Locale
@@ -94,11 +98,13 @@ fun MarketsScreen(
                     horizontalArrangement = Arrangement.SpaceBetween,
                     verticalAlignment = Alignment.CenterVertically
                 ) {
-                    Column {
+                    Column(modifier = Modifier.weight(1f)) {
                         Text(
                             text = "${quote.displayName} (${quote.symbol})",
                             style = MaterialTheme.typography.titleLarge,
-                            color = AegisTextPrimary
+                            color = AegisTextPrimary,
+                            maxLines = 1,
+                            overflow = TextOverflow.Ellipsis
                         )
                         Text(
                             text = if (isConnected && quote.quoteEpochMs != null) {
@@ -108,9 +114,12 @@ fun MarketsScreen(
                                 "DISCONNECTED • No live quote stream"
                             },
                             style = MaterialTheme.typography.labelSmall,
-                            color = AegisTextSecondary
+                            color = AegisTextSecondary,
+                            maxLines = 1,
+                            overflow = TextOverflow.Ellipsis
                         )
                     }
+                    Spacer(modifier = Modifier.width(8.dp))
                     StatusPillBadge(
                         text = quote.regime.label.uppercase(Locale.US),
                         accentColor = if (isConnected) AegisCyan else AegisTextMuted
@@ -125,12 +134,12 @@ fun MarketsScreen(
                 ) {
                     MarketPriceTile(
                         label = "BID",
-                        value = quote.bid?.let { String.format(Locale.US, "%.2f", it) } ?: "--",
+                        value = quote.bid?.let { PriceFormatters.formatPrice(it, activeInstrument, quote.pipSize) } ?: "--",
                         color = AegisCrimson
                     )
                     MarketPriceTile(
                         label = "ASK",
-                        value = quote.ask?.let { String.format(Locale.US, "%.2f", it) } ?: "--",
+                        value = quote.ask?.let { PriceFormatters.formatPrice(it, activeInstrument, quote.pipSize) } ?: "--",
                         color = AegisEmerald
                     )
                     MarketPriceTile(
@@ -140,7 +149,7 @@ fun MarketsScreen(
                     )
                     MarketPriceTile(
                         label = "ATR (14)",
-                        value = quote.atr14?.let { String.format(Locale.US, "%.2f", it) } ?: "--",
+                        value = quote.atr14?.let { PriceFormatters.formatAtr(it, activeInstrument, quote.pipSize) } ?: "--",
                         color = AegisCyan
                     )
                 }
@@ -150,27 +159,41 @@ fun MarketsScreen(
         // Candlestick Chart + Timeframe Switcher
         item {
             AegisGlassCard {
-                Row(
+                Column(
                     modifier = Modifier.fillMaxWidth(),
-                    horizontalArrangement = Arrangement.SpaceBetween,
-                    verticalAlignment = Alignment.CenterVertically
+                    verticalArrangement = Arrangement.spacedBy(8.dp)
                 ) {
                     Text(
                         text = "Live OHLC & EMA Structure",
                         style = MaterialTheme.typography.titleMedium,
-                        color = AegisTextPrimary
+                        color = AegisTextPrimary,
+                        maxLines = 1,
+                        overflow = TextOverflow.Ellipsis
                     )
-                    Row(horizontalArrangement = Arrangement.spacedBy(6.dp)) {
+                    Row(
+                        modifier = Modifier.fillMaxWidth(),
+                        horizontalArrangement = Arrangement.spacedBy(8.dp)
+                    ) {
                         listOf("M1", "M5", "M15").forEach { tf ->
                             FilterChip(
                                 selected = state.selectedChartTimeframe == tf,
                                 onClick = { onSelectTimeframe(tf) },
-                                label = { Text(tf, style = MaterialTheme.typography.labelSmall) },
+                                label = {
+                                    Text(
+                                        text = tf,
+                                        style = MaterialTheme.typography.labelMedium,
+                                        maxLines = 1,
+                                        softWrap = false
+                                    )
+                                },
                                 colors = FilterChipDefaults.filterChipColors(
                                     selectedContainerColor = AegisPanelElevated,
                                     selectedLabelColor = AegisCyan
                                 ),
-                                modifier = Modifier.testTag("tf_chip_$tf")
+                                modifier = Modifier
+                                    .widthIn(min = 52.dp)
+                                    .heightIn(min = 48.dp)
+                                    .testTag("tf_chip_$tf")
                             )
                         }
                     }
@@ -190,12 +213,12 @@ fun MarketsScreen(
                     horizontalArrangement = Arrangement.SpaceBetween
                 ) {
                     Text(
-                        text = "EMA9: ${quote.ema9?.let { String.format(Locale.US, "%.2f", it) } ?: "--"}",
+                        text = "EMA9: ${quote.ema9?.let { PriceFormatters.formatPrice(it, activeInstrument, quote.pipSize) } ?: "--"}",
                         style = MaterialTheme.typography.labelSmall,
                         color = AegisCyan
                     )
                     Text(
-                        text = "EMA21: ${quote.ema21?.let { String.format(Locale.US, "%.2f", it) } ?: "--"}",
+                        text = "EMA21: ${quote.ema21?.let { PriceFormatters.formatPrice(it, activeInstrument, quote.pipSize) } ?: "--"}",
                         style = MaterialTheme.typography.labelSmall,
                         color = AegisGold
                     )

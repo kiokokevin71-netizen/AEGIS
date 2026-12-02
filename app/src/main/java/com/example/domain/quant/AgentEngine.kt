@@ -18,6 +18,8 @@ import com.example.domain.model.OpenPosition
 import com.example.domain.model.RiskConfig
 import com.example.domain.model.RiskStatus
 import com.example.domain.model.SignalDirection
+import com.example.domain.model.normalizeSupportedInstrument
+import com.example.util.PriceFormatters
 import java.text.SimpleDateFormat
 import java.util.Calendar
 import java.util.Date
@@ -60,7 +62,7 @@ object AgentEngine {
         val candles = quote.m1Candles
         val last = candles.last()
         val prev = candles[candles.size - 2]
-        val atr = quote.atr14 ?: Indicators.latestAtr(candles, 14) ?: 0.5
+        val atr = quote.atr14 ?: Indicators.latestAtr(candles, 14) ?: max(quote.pipSize * 15.0, 0.0005)
         val baselineAtr = quote.historicalAtr ?: atr
         val rsi = quote.rsi14 ?: Indicators.latestRsi(candles, 14) ?: 50.0
         val ema9 = quote.ema9 ?: last.close
@@ -81,7 +83,7 @@ object AgentEngine {
             else -> SignalDirection.HOLD
         }
         val momConf = when (momDir) {
-            SignalDirection.BUY, SignalDirection.SELL -> min(0.92, 0.58 + abs(ema9 - ema21) / max(atr, 0.01) * 0.25)
+            SignalDirection.BUY, SignalDirection.SELL -> min(0.92, 0.58 + abs(ema9 - ema21) / max(atr, quote.pipSize.coerceAtLeast(1e-5)) * 0.25)
             else -> 0.35
         }
         val a01 = AgentProposal(
@@ -93,10 +95,10 @@ object AgentEngine {
             initialStopProposal = if (momDir == SignalDirection.BUY) entry - atr * 1.5 else if (momDir == SignalDirection.SELL) sellEntry + atr * 1.5 else null,
             targetProposal = if (momDir == SignalDirection.BUY) entry + atr * 2.6 else if (momDir == SignalDirection.SELL) sellEntry - atr * 2.6 else null,
             regime = regime,
-            rationale = "EMA 9/21/50 stack ${if (ema9 > ema21) "bullish" else "bearish"}, candle displacement ${String.format(Locale.US, "%.2f", abs(last.close - last.open))}.",
+            rationale = "EMA 9/21/50 stack ${if (ema9 > ema21) "bullish" else "bearish"}, candle displacement ${PriceFormatters.formatAtr(abs(last.close - last.open), quote.symbol, quote.pipSize)}.",
             invalidatingConditions = "EMA9 crosses back over EMA21 or RSI exhaustion (>75 / <25).",
             metric1Label = "EMA Δ",
-            metric1Value = String.format(Locale.US, "%.2f", ema9 - ema21),
+            metric1Value = PriceFormatters.formatAtr(ema9 - ema21, quote.symbol, quote.pipSize),
             metric2Label = "RSI",
             metric2Value = String.format(Locale.US, "%.1f", rsi),
             timestampMs = now
@@ -124,15 +126,15 @@ object AgentEngine {
             targetProposal = if (liqDir == SignalDirection.BUY) priorHigh else if (liqDir == SignalDirection.SELL) priorLow else null,
             regime = regime,
             rationale = when (liqDir) {
-                SignalDirection.BUY -> "Sell-side liquidity sweep below ${String.format(Locale.US, "%.2f", priorLow)} with bullish reclaim."
-                SignalDirection.SELL -> "Buy-side liquidity sweep above ${String.format(Locale.US, "%.2f", priorHigh)} with rejection wick."
-                else -> "Monitoring liquidity pools at ${String.format(Locale.US, "%.2f", priorLow)} / ${String.format(Locale.US, "%.2f", priorHigh)}."
+                SignalDirection.BUY -> "Sell-side liquidity sweep below ${PriceFormatters.formatPrice(priorLow, quote.symbol, quote.pipSize)} with bullish reclaim."
+                SignalDirection.SELL -> "Buy-side liquidity sweep above ${PriceFormatters.formatPrice(priorHigh, quote.symbol, quote.pipSize)} with rejection wick."
+                else -> "Monitoring liquidity pools at ${PriceFormatters.formatPrice(priorLow, quote.symbol, quote.pipSize)} / ${PriceFormatters.formatPrice(priorHigh, quote.symbol, quote.pipSize)}."
             },
             invalidatingConditions = "Clean close outside swept extreme without reclaim.",
             metric1Label = "POOL L",
-            metric1Value = String.format(Locale.US, "%.2f", priorLow),
+            metric1Value = PriceFormatters.formatPrice(priorLow, quote.symbol, quote.pipSize),
             metric2Label = "POOL H",
-            metric2Value = String.format(Locale.US, "%.2f", priorHigh),
+            metric2Value = PriceFormatters.formatPrice(priorHigh, quote.symbol, quote.pipSize),
             timestampMs = now
         )
 
@@ -155,8 +157,8 @@ object AgentEngine {
             targetProposal = if (brkDir == SignalDirection.BUY) entry + atr * 2.4 else if (brkDir == SignalDirection.SELL) sellEntry - atr * 2.4 else null,
             regime = regime,
             rationale = when (brkDir) {
-                SignalDirection.BUY -> "M1 candle closed above structure ${String.format(Locale.US, "%.2f", priorHigh)} without overextension."
-                SignalDirection.SELL -> "M1 candle closed below support ${String.format(Locale.US, "%.2f", priorLow)}."
+                SignalDirection.BUY -> "M1 candle closed above structure ${PriceFormatters.formatPrice(priorHigh, quote.symbol, quote.pipSize)} without overextension."
+                SignalDirection.SELL -> "M1 candle closed below support ${PriceFormatters.formatPrice(priorLow, quote.symbol, quote.pipSize)}."
                 else -> "Range intact. Bollinger width ${(bbWidth * 100).let { String.format(Locale.US, "%.3f%%", it) }}."
             },
             invalidatingConditions = "Close back inside prior range structure.",
@@ -187,7 +189,7 @@ object AgentEngine {
             metric1Label = "RSI-14",
             metric1Value = String.format(Locale.US, "%.1f", rsi),
             metric2Label = "SWING Δ",
-            metric2Value = String.format(Locale.US, "%.2f", swingHigh - swingLow),
+            metric2Value = PriceFormatters.formatAtr(swingHigh - swingLow, quote.symbol, quote.pipSize),
             timestampMs = now
         )
 
@@ -204,10 +206,10 @@ object AgentEngine {
             initialStopProposal = null,
             targetProposal = null,
             regime = regime,
-            rationale = "ATR(14)=${String.format(Locale.US, "%.2f", atr)}, Spread/ATR=${String.format(Locale.US, "%.2f", spreadToAtr)}. ${if (analytics.hasData) "Account PF=${String.format(Locale.US, "%.2f", analytics.profitFactor)}." else "Awaiting closed deals."}",
+            rationale = "ATR(14)=${PriceFormatters.formatAtr(atr, quote.symbol, quote.pipSize)}, Spread/ATR=${String.format(Locale.US, "%.2f", spreadToAtr)}. ${if (analytics.hasData) "Account PF=${String.format(Locale.US, "%.2f", analytics.profitFactor)}." else "Awaiting closed deals."}",
             invalidatingConditions = "Spread/ATR exceeds 0.40 or abnormal spike.",
             metric1Label = "ATR-14",
-            metric1Value = String.format(Locale.US, "%.2f", atr),
+            metric1Value = PriceFormatters.formatAtr(atr, quote.symbol, quote.pipSize),
             metric2Label = "SPR/ATR",
             metric2Value = String.format(Locale.US, "%.2f", spreadToAtr),
             timestampMs = now
@@ -305,13 +307,14 @@ object AgentEngine {
                 timestampMs = now
             )
         } else {
+            val instLabel = normalizeSupportedInstrument(quote.symbol) ?: quote.symbol
             CoordinatorDecision(
                 action = SignalDirection.HOLD,
                 confidence = avgConf,
                 winningAgent = leader?.agentId?.code ?: "AEGIS_STANDBY",
                 conflictDetected = false,
                 consensusSummary = "Insufficient independent confirmation (${activeGroup.size}/2 min)",
-                rationale = "Waiting for multi-agent alignment on XAUUSD M1/M5 structure.",
+                rationale = "Waiting for multi-agent alignment on $instLabel M1/M5 structure.",
                 timestampMs = now
             )
         }
@@ -603,9 +606,10 @@ object AgentEngine {
 
             if (positionDir != null) {
                 var closedPnl: Double? = null
+                val stopDenom = max(abs(entryPrice - stopPrice), max(entryPrice * 1e-6, 1e-5))
                 if (positionDir == SignalDirection.BUY) {
                     if (bar.low <= stopPrice) {
-                        val rMult = (stopPrice - entryPrice) / max(abs(entryPrice - stopPrice), 0.01)
+                        val rMult = (stopPrice - entryPrice) / stopDenom
                         closedPnl = rMult * riskUsd
                     } else if (bar.high >= targetPrice) {
                         closedPnl = 1.75 * riskUsd
@@ -615,7 +619,7 @@ object AgentEngine {
                     }
                 } else if (positionDir == SignalDirection.SELL) {
                     if (bar.high >= stopPrice) {
-                        val rMult = (entryPrice - stopPrice) / max(abs(stopPrice - entryPrice), 0.01)
+                        val rMult = (entryPrice - stopPrice) / stopDenom
                         closedPnl = rMult * riskUsd
                     } else if (bar.low <= targetPrice) {
                         closedPnl = 1.75 * riskUsd

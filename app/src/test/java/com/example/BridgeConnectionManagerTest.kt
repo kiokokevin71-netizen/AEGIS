@@ -243,6 +243,17 @@ class BridgeConnectionManagerTest {
         ).also { createdManagers += it }
     }
 
+    private suspend fun waitUntil(
+        timeoutMs: Long = 3_000L,
+        stepMs: Long = 25L,
+        predicate: () -> Boolean
+    ) {
+        val deadline = System.currentTimeMillis() + timeoutMs
+        while (!predicate() && System.currentTimeMillis() < deadline) {
+            delay(stepMs)
+        }
+    }
+
     @Test
     fun `default backoff schedule follows 2 5 10 20 30 seconds`() {
         assertEquals(
@@ -273,7 +284,10 @@ class BridgeConnectionManagerTest {
         val beforeHealthHits = healthHits.get()
         manager.onAppBackgrounded()
         manager.onAppResumed()
-        delay(250L)
+        waitUntil {
+            manager.snapshot.value.state == BridgeConnectionState.CONNECTED &&
+                healthHits.get() >= beforeHealthHits + 1
+        }
         assertEquals(BridgeConnectionState.CONNECTED, manager.snapshot.value.state)
         assertTrue(healthHits.get() >= beforeHealthHits + 1)
 
@@ -284,7 +298,10 @@ class BridgeConnectionManagerTest {
 
         bridgeAvailable = true
         manager.onAppResumed()
-        delay(300L)
+        waitUntil {
+            manager.snapshot.value.state == BridgeConnectionState.CONNECTED &&
+                manager.snapshot.value.mt5Connected
+        }
         assertEquals(BridgeConnectionState.CONNECTED, manager.snapshot.value.state)
         assertTrue(manager.snapshot.value.mt5Connected)
     }
@@ -309,7 +326,10 @@ class BridgeConnectionManagerTest {
         assertFalse(manager.snapshot.value.networkAvailable)
 
         manager.onNetworkAvailable()
-        delay(300L)
+        waitUntil {
+            manager.snapshot.value.state == BridgeConnectionState.CONNECTED &&
+                manager.snapshot.value.networkAvailable
+        }
         assertEquals(BridgeConnectionState.CONNECTED, manager.snapshot.value.state)
         assertTrue(manager.snapshot.value.networkAvailable)
 
@@ -317,11 +337,14 @@ class BridgeConnectionManagerTest {
         bridgeAvailable = false
         assertFalse(manager.performSingleHealthAndSync(triggerReconnectOnFailure = true))
         assertEquals(BridgeConnectionState.RECONNECTING, manager.snapshot.value.state)
-        delay(200L)
+        waitUntil { manager.snapshot.value.retryAttempt >= 1 }
         assertTrue(manager.snapshot.value.retryAttempt >= 1)
 
         bridgeAvailable = true
-        delay(350L)
+        waitUntil {
+            manager.snapshot.value.state == BridgeConnectionState.CONNECTED &&
+                manager.snapshot.value.retryAttempt == 0
+        }
         assertEquals(BridgeConnectionState.CONNECTED, manager.snapshot.value.state)
         assertEquals(0, manager.snapshot.value.retryAttempt)
     }
@@ -341,7 +364,7 @@ class BridgeConnectionManagerTest {
         val managerAfterRestart = newManager(store2)
         managerAfterRestart.initialize()
 
-        delay(450L)
+        waitUntil { managerAfterRestart.snapshot.value.state == BridgeConnectionState.CONNECTED }
         val snap = managerAfterRestart.snapshot.value
         assertEquals(BridgeConnectionState.CONNECTED, snap.state)
         assertFalse(snap.statusMessage.contains(validToken))
@@ -427,20 +450,26 @@ class BridgeConnectionManagerTest {
 
         // Fail initially with wrong token
         store.saveBridgeCredentials(baseUrl, "bad-token")
-        delay(250L)
+        waitUntil { manager.snapshot.value.state == BridgeConnectionState.AUTHENTICATION_FAILED }
         assertEquals(BridgeConnectionState.AUTHENTICATION_FAILED, manager.snapshot.value.state)
 
         // Update credentials and invoke manualReconnect()
         store.saveBridgeCredentials(baseUrl, validToken)
         manager.manualReconnect()
-        delay(350L)
+        waitUntil {
+            manager.snapshot.value.state == BridgeConnectionState.CONNECTED &&
+                manager.snapshot.value.mt5Connected
+        }
         assertEquals(BridgeConnectionState.CONNECTED, manager.snapshot.value.state)
         assertTrue(manager.snapshot.value.mt5Connected)
 
         // MT5 closes while bridge remains online -> onAppResumed syncs mt5Connected = false cleanly
         mt5Connected = false
         manager.onAppResumed()
-        delay(300L)
+        waitUntil {
+            manager.snapshot.value.state == BridgeConnectionState.CONNECTED &&
+                !manager.snapshot.value.mt5Connected
+        }
         assertEquals(BridgeConnectionState.CONNECTED, manager.snapshot.value.state)
         assertFalse(manager.snapshot.value.mt5Connected)
     }

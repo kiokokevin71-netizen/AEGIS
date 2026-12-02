@@ -84,8 +84,9 @@ service cloud.firestore {
           'riskRewardRatio', 'strategy', 'confidence', 'regime', 'rationale', 'status',
           'sourceBroker', 'ema9', 'ema21', 'ema50', 'rsi14', 'atr14', 'spreadPoints',
           'quoteAgeSec', 'validationPassed', 'validationReasons', 'rejectionReason',
-          'executionTicket', 'executionIntentId', 'executionError', 'candleEpoch',
-          'createdEpoch', 'expiresEpoch', 'updatedEpoch', 'createdAt', 'updatedAt'
+          'executionTicket', 'executionIntentId', 'executionError',
+          'instrumentLockGeneration', 'archived', 'invalidatedReason',
+          'candleEpoch', 'createdEpoch', 'expiresEpoch', 'updatedEpoch', 'createdAt', 'updatedAt'
         ])
         && isNonEmptyStr(data.symbol, 32)
         && isNonEmptyStr(data.timeframe, 16)
@@ -113,6 +114,9 @@ service cloud.firestore {
         && isOptionalInt(data, 'executionTicket')
         && isOptionalStr(data, 'executionIntentId', 128)
         && isOptionalStr(data, 'executionError', 300)
+        && (!('instrumentLockGeneration' in data) || (data.instrumentLockGeneration is int && data.instrumentLockGeneration >= 1))
+        && (!('archived' in data) || data.archived is bool)
+        && isOptionalStr(data, 'invalidatedReason', 200)
         && data.candleEpoch is int
         && data.createdEpoch is int
         && data.expiresEpoch is int
@@ -169,6 +173,9 @@ service cloud.firestore {
             'executionTicket',
             'executionIntentId',
             'executionError',
+            'instrumentLockGeneration',
+            'archived',
+            'invalidatedReason',
             'updatedEpoch',
             'updatedAt'
           ]);

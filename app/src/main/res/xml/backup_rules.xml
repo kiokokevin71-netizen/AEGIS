@@ -5,4 +5,6 @@
     <exclude domain="database" path="aegis_audit.db-wal" />
     <exclude domain="file" path="datastore/aegis_secure_prefs.preferences_pb" />
     <exclude domain="sharedpref" path="aegis_appcheck_meta.xml" />
+    <exclude domain="sharedpref" path="com.google.firebase.appcheck.debug.store.W0RFRkFVTFRdKzE6OTA0NjA1ODk3MTY0OmFuZHJvaWQ6YWNhMjFhYmU1MTUxOTI4ZWQwY2Q2OQ.xml" />
+    <exclude domain="sharedpref" path="com.google.firebase.appcheck.store.W0RFRkFVTFRdKzE6OTA0NjA1ODk3MTY0OmFuZHJvaWQ6YWNhMjFhYmU1MTUxOTI4ZWQwY2Q2OQ.xml" />
 </full-backup-content>

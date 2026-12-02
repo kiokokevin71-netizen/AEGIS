@@ -20,12 +20,12 @@ import androidx.compose.foundation.lazy.LazyColumn
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.automirrored.filled.ArrowBack
+import androidx.compose.material.icons.automirrored.filled.ShowChart
 import androidx.compose.material.icons.filled.AccountBalanceWallet
 import androidx.compose.material.icons.filled.Bolt
 import androidx.compose.material.icons.filled.CandlestickChart
 import androidx.compose.material.icons.filled.Link
 import androidx.compose.material.icons.filled.Refresh
-import androidx.compose.material.icons.filled.ShowChart
 import androidx.compose.material3.Button
 import androidx.compose.material3.ButtonDefaults
 import androidx.compose.material3.HorizontalDivider
@@ -58,6 +58,7 @@ import com.example.ui.theme.AegisBackground
 import com.example.ui.theme.AegisBorderGlow
 import com.example.ui.theme.AegisBorderSubtle
 import com.example.ui.theme.AegisCrimson
+import com.example.util.PriceFormatters
 import com.example.ui.theme.AegisCyan
 import com.example.ui.theme.AegisEmerald
 import com.example.ui.theme.AegisGold
@@ -241,7 +242,7 @@ private fun HistoricalPnlLineCard(
                 horizontalArrangement = Arrangement.spacedBy(8.dp)
             ) {
                 Icon(
-                    imageVector = Icons.Default.ShowChart,
+                    imageVector = Icons.AutoMirrored.Filled.ShowChart,
                     contentDescription = null,
                     tint = AegisCyan,
                     modifier = Modifier.size(20.dp)
@@ -407,16 +408,7 @@ private fun RealTimeBalanceCard(
             HorizontalDivider(color = AegisBorderSubtle)
             Spacer(modifier = Modifier.height(12.dp))
 
-            val liveFloating = if (
-                acc.equity != null &&
-                acc.balance != null &&
-                abs(acc.floatingPnl) < 1e-9 &&
-                abs(acc.equity - acc.balance) > 1e-9
-            ) {
-                acc.equity - acc.balance
-            } else {
-                acc.floatingPnl
-            }
+            val liveFloating = acc.effectiveFloatingPnl()
             val floatSign = if (liveFloating >= 0.0) "+" else "-"
             val floatColor = if (liveFloating >= 0.0) AegisEmerald else AegisCrimson
 
@@ -493,9 +485,9 @@ private fun PendingOrdersCard(
                             color = AegisTextPrimary
                         )
                         Text(
-                            text = "Entry ${String.format(Locale.US, "%.2f", order.priceOpen)} | SL ${
-                                order.sl?.let { String.format(Locale.US, "%.2f", it) } ?: "--"
-                            } | TP ${order.tp?.let { String.format(Locale.US, "%.2f", it) } ?: "--"}",
+                            text = "Entry ${PriceFormatters.formatPrice(order.priceOpen, order.symbol)} | SL ${
+                                order.sl?.let { PriceFormatters.formatPrice(it, order.symbol) } ?: "--"
+                            } | TP ${order.tp?.let { PriceFormatters.formatPrice(it, order.symbol) } ?: "--"}",
                             style = MaterialTheme.typography.labelSmall,
                             color = AegisTextSecondary
                         )
@@ -675,7 +667,7 @@ private fun PositionRowItem(
             horizontalArrangement = Arrangement.SpaceBetween
         ) {
             Text(
-                text = "Entry ${String.format(Locale.US, "%.2f", pos.entryPrice)} | Spot ${String.format(Locale.US, "%.2f", pos.currentPrice)}",
+                text = "Entry ${PriceFormatters.formatPrice(pos.entryPrice, pos.symbol)} | Spot ${PriceFormatters.formatPrice(pos.currentPrice, pos.symbol)}",
                 style = MaterialTheme.typography.labelSmall,
                 color = AegisTextSecondary
             )
@@ -691,7 +683,7 @@ private fun PositionRowItem(
             horizontalArrangement = Arrangement.SpaceBetween
         ) {
             Text(
-                text = "SL ${pos.currentSl?.let { String.format(Locale.US, "%.2f", it) } ?: "--"} • ${pos.stopStage.label}",
+                text = "SL ${pos.currentSl?.let { PriceFormatters.formatPrice(it, pos.symbol) } ?: "--"} • ${pos.stopStage.label}",
                 style = MaterialTheme.typography.labelSmall,
                 color = AegisTextMuted
             )
@@ -772,8 +764,8 @@ private fun MarketVolatilityMetricsCard(
 
         Text(
             text = if (isConnected && quote.bid != null) {
-                "${quote.symbol} Bid ${String.format(Locale.US, "%.2f", quote.bid)} / Ask ${
-                    quote.ask?.let { String.format(Locale.US, "%.2f", it) } ?: "--"
+                "${quote.symbol} Bid ${PriceFormatters.formatPrice(quote.bid, quote.symbol, quote.pipSize)} / Ask ${
+                    quote.ask?.let { PriceFormatters.formatPrice(it, quote.symbol, quote.pipSize) } ?: "--"
                 } • Regime: ${quote.regime.label}"
             } else {
                 "DISCONNECTED • Awaiting live ${quote.symbol} tick & candle stream"
@@ -800,7 +792,7 @@ private fun MarketVolatilityMetricsCard(
         ) {
             MetricTile(
                 label = "ATR (14)",
-                value = quote.atr14?.let { String.format(Locale.US, "%.2f", it) } ?: "--",
+                value = quote.atr14?.let { PriceFormatters.formatAtr(it, quote.symbol, quote.pipSize) } ?: "--",
                 valueColor = AegisCyan,
                 modifier = Modifier.weight(1f)
             )

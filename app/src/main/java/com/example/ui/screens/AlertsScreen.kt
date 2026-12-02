@@ -1,11 +1,8 @@
 package com.example.ui.screens
 
 import android.Manifest
-import android.content.Intent
 import android.content.pm.PackageManager
-import android.net.Uri
 import android.os.Build
-import android.provider.Settings
 import androidx.activity.compose.rememberLauncherForActivityResult
 import androidx.activity.result.contract.ActivityResultContracts
 import androidx.compose.foundation.BorderStroke
@@ -84,6 +81,7 @@ import com.example.ui.theme.AegisTextMuted
 import com.example.ui.theme.AegisTextPrimary
 import com.example.ui.theme.AegisTextSecondary
 import com.example.util.DateFormatters
+import com.example.util.PriceFormatters
 
 @Composable
 fun AlertsScreen(
@@ -244,11 +242,7 @@ fun AlertsScreen(
                         if (permissionDeniedOnce) {
                             OutlinedButton(
                                 onClick = {
-                                    val intent = Intent(Settings.ACTION_APPLICATION_DETAILS_SETTINGS).apply {
-                                        data = Uri.fromParts("package", context.packageName, null)
-                                        addFlags(Intent.FLAG_ACTIVITY_NEW_TASK)
-                                    }
-                                    context.startActivity(intent)
+                                    PriceFormatters.openAppSettingsSafe(context)
                                 },
                                 modifier = Modifier.heightIn(min = 48.dp)
                             ) {

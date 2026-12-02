@@ -1,7 +1,6 @@
 package com.example.ui.screens
 
 import android.content.Context
-import android.content.Intent
 import androidx.activity.compose.BackHandler
 import androidx.compose.foundation.background
 import androidx.compose.foundation.border
@@ -50,6 +49,7 @@ import com.example.ui.theme.AegisTextMuted
 import com.example.ui.theme.AegisTextPrimary
 import com.example.ui.theme.AegisTextSecondary
 import com.example.util.DateFormatters
+import com.example.util.PriceFormatters
 import java.util.Locale
 
 @Composable
@@ -189,9 +189,9 @@ fun SignalDetailScreen(
                 DetailRow("Lock Generation", "Gen #${signal.instrumentLockGeneration}")
                 DetailRow("Strategy", signal.strategy.ifBlank { unavailable })
                 DetailRow("Confidence", "${(signal.confidence * 100).toInt()}%")
-                DetailRow("Entry Price", if (signal.entryPrice > 0.0) String.format(Locale.US, "%.2f", signal.entryPrice) else unavailable)
-                DetailRow("Stop Loss", signal.stopLoss?.let { String.format(Locale.US, "%.2f", it) } ?: unavailable)
-                DetailRow("Take Profit", signal.takeProfit?.let { String.format(Locale.US, "%.2f", it) } ?: unavailable)
+                DetailRow("Entry Price", if (signal.entryPrice > 0.0) PriceFormatters.formatPrice(signal.entryPrice, signal.symbol) else unavailable)
+                DetailRow("Stop Loss", signal.stopLoss?.let { PriceFormatters.formatPrice(it, signal.symbol) } ?: unavailable)
+                DetailRow("Take Profit", signal.takeProfit?.let { PriceFormatters.formatPrice(it, signal.symbol) } ?: unavailable)
                 DetailRow("Risk / Reward", signal.riskRewardRatio?.let { String.format(Locale.US, "1 : %.2f", it) } ?: unavailable)
                 DetailRow("Regime", signal.regime.label)
                 DetailRow("Source Broker", signal.sourceBroker.ifBlank { unavailable })
@@ -210,11 +210,11 @@ fun SignalDetailScreen(
                     color = AegisTextPrimary
                 )
                 Spacer(modifier = Modifier.height(8.dp))
-                DetailRow("EMA 9", signal.ema9?.let { String.format(Locale.US, "%.3f", it) } ?: unavailable, tag = "detail_ema9")
-                DetailRow("EMA 21", signal.ema21?.let { String.format(Locale.US, "%.3f", it) } ?: unavailable, tag = "detail_ema21")
-                DetailRow("EMA 50", signal.ema50?.let { String.format(Locale.US, "%.3f", it) } ?: unavailable, tag = "detail_ema50")
+                DetailRow("EMA 9", signal.ema9?.let { PriceFormatters.formatPrice(it, signal.symbol) } ?: unavailable, tag = "detail_ema9")
+                DetailRow("EMA 21", signal.ema21?.let { PriceFormatters.formatPrice(it, signal.symbol) } ?: unavailable, tag = "detail_ema21")
+                DetailRow("EMA 50", signal.ema50?.let { PriceFormatters.formatPrice(it, signal.symbol) } ?: unavailable, tag = "detail_ema50")
                 DetailRow("RSI (14)", signal.rsi14?.let { String.format(Locale.US, "%.2f", it) } ?: unavailable, tag = "detail_rsi14")
-                DetailRow("ATR (14)", signal.atr14?.let { String.format(Locale.US, "%.3f", it) } ?: unavailable, tag = "detail_atr14")
+                DetailRow("ATR (14)", signal.atr14?.let { PriceFormatters.formatAtr(it, signal.symbol) } ?: unavailable, tag = "detail_atr14")
                 DetailRow("Spread (pts)", signal.spreadPoints?.let { String.format(Locale.US, "%.1f", it) } ?: unavailable, tag = "detail_spread")
                 DetailRow("Quote Freshness", signal.quoteAgeSec?.let { "${it}s" } ?: unavailable, tag = "detail_quote_age")
             }
@@ -352,12 +352,10 @@ private fun DetailRow(
 }
 
 private fun shareDetailIntent(context: Context, text: String) {
-    val sendIntent = Intent(Intent.ACTION_SEND).apply {
-        putExtra(Intent.EXTRA_TEXT, text)
-        putExtra(Intent.EXTRA_SUBJECT, "AEGIS MT5 Signal Detail")
-        type = "text/plain"
-    }
-    val chooser = Intent.createChooser(sendIntent, "Share MT5 Trading Signal")
-    chooser.addFlags(Intent.FLAG_ACTIVITY_NEW_TASK)
-    context.startActivity(chooser)
+    PriceFormatters.shareTextSafe(
+        context = context,
+        text = text,
+        subject = "AEGIS MT5 Signal Detail",
+        chooserTitle = "Share MT5 Trading Signal"
+    )
 }

@@ -24,13 +24,13 @@ import androidx.compose.foundation.lazy.LazyColumn
 import androidx.compose.foundation.rememberScrollState
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.material.icons.Icons
+import androidx.compose.material.icons.automirrored.filled.ShowChart
+import androidx.compose.material.icons.automirrored.filled.TrendingUp
 import androidx.compose.material.icons.filled.AutoAwesome
 import androidx.compose.material.icons.filled.Link
 import androidx.compose.material.icons.filled.Refresh
 import androidx.compose.material.icons.filled.Shield
-import androidx.compose.material.icons.filled.ShowChart
 import androidx.compose.material.icons.filled.Speed
-import androidx.compose.material.icons.filled.TrendingUp
 import androidx.compose.material.icons.filled.Warning
 import androidx.compose.material3.Button
 import androidx.compose.material3.ButtonDefaults
@@ -456,18 +456,8 @@ private fun HeroEquityBlock(
     } else {
         "DISCONNECTED"
     }
-    val liveFloatingPnl = if (
-        acc.equity != null &&
-        acc.balance != null &&
-        abs(acc.floatingPnl) < 1e-9 &&
-        abs(acc.equity - acc.balance) > 1e-9
-    ) {
-        acc.equity - acc.balance
-    } else {
-        acc.floatingPnl
-    }
-    val bal = acc.balance ?: 0.0
-    val floatingPct = if (bal > 0.0) (liveFloatingPnl / bal) * 100.0 else 0.0
+    val liveFloatingPnl = acc.effectiveFloatingPnl()
+    val floatingPct = acc.effectiveFloatingPnlPct()
 
     Column(
         modifier = modifier,
@@ -540,7 +530,7 @@ private fun HeroMiniCardsRow(
                 verticalAlignment = Alignment.CenterVertically,
                 horizontalArrangement = Arrangement.spacedBy(6.dp)
             ) {
-                Icon(Icons.Default.TrendingUp, contentDescription = null, tint = AegisEmerald, modifier = Modifier.size(15.dp))
+                Icon(Icons.AutoMirrored.Filled.TrendingUp, contentDescription = null, tint = AegisEmerald, modifier = Modifier.size(15.dp))
                 Text("Kelly criterion", style = MaterialTheme.typography.bodySmall, color = AegisTextSecondary)
             }
             Spacer(modifier = Modifier.height(4.dp))
@@ -569,7 +559,7 @@ private fun HeroMiniCardsRow(
                 verticalAlignment = Alignment.CenterVertically,
                 horizontalArrangement = Arrangement.spacedBy(6.dp)
             ) {
-                Icon(Icons.Default.ShowChart, contentDescription = null, tint = AegisCyan, modifier = Modifier.size(15.dp))
+                Icon(Icons.AutoMirrored.Filled.ShowChart, contentDescription = null, tint = AegisCyan, modifier = Modifier.size(15.dp))
                 Text("Active exposure", style = MaterialTheme.typography.bodySmall, color = AegisTextSecondary)
             }
             Spacer(modifier = Modifier.height(4.dp))
@@ -606,7 +596,9 @@ private fun HeroMiniCardsRow(
             }
             Spacer(modifier = Modifier.height(4.dp))
             Text(
-                text = state.quote.bid?.let { String.format(Locale.US, "%.2f", it) } ?: "NO DATA",
+                text = state.quote.bid?.let {
+                    com.example.util.PriceFormatters.formatPrice(it, activeInstrument, state.quote.pipSize)
+                } ?: "NO DATA",
                 style = MaterialTheme.typography.titleMedium,
                 color = if (state.quote.bid != null) AegisCyan else AegisTextMuted
             )

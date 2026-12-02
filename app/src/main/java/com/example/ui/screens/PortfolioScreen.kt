@@ -35,6 +35,7 @@ import com.example.ui.theme.AegisTextMuted
 import com.example.ui.theme.AegisTextPrimary
 import com.example.ui.theme.AegisTextSecondary
 import com.example.util.DateFormatters
+import com.example.util.PriceFormatters
 import java.util.Locale
 import kotlin.math.abs
 
@@ -87,13 +88,14 @@ fun PortfolioScreen(
                     StatColumn("Balance", state.account.balance?.let { "$${String.format(Locale.US, "%,.2f", it)}" } ?: "--")
                     StatColumn("Equity", state.account.equity?.let { "$${String.format(Locale.US, "%,.2f", it)}" } ?: "--")
                     StatColumn("Free Margin", state.account.freeMargin?.let { "$${String.format(Locale.US, "%,.2f", it)}" } ?: "--")
+                    val liveFloating = state.account.effectiveFloatingPnl()
                     StatColumn(
                         "Floating P/L",
                         if (isConnected) {
-                            val sign = if (state.account.floatingPnl >= 0) "+" else "-"
-                            "$sign$${String.format(Locale.US, "%.2f", abs(state.account.floatingPnl))}"
+                            val sign = if (liveFloating >= 0) "+" else "-"
+                            "$sign$${String.format(Locale.US, "%.2f", abs(liveFloating))}"
                         } else "--",
-                        valueColor = if (state.account.floatingPnl >= 0) AegisEmerald else AegisCrimson
+                        valueColor = if (liveFloating >= 0) AegisEmerald else AegisCrimson
                     )
                 }
             }
@@ -243,7 +245,7 @@ private fun OpenPositionCard(
             color = AegisTextSecondary
         )
         Text(
-            text = "Entry ${String.format(Locale.US, "%.2f", pos.entryPrice)} -> Now ${String.format(Locale.US, "%.2f", pos.currentPrice)} • Opened $dateStr",
+            text = "Entry ${PriceFormatters.formatPrice(pos.entryPrice, pos.symbol)} -> Now ${PriceFormatters.formatPrice(pos.currentPrice, pos.symbol)} • Opened $dateStr",
             style = MaterialTheme.typography.labelSmall,
             color = AegisTextMuted
         )

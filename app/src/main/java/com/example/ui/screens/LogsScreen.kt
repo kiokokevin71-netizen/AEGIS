@@ -1,6 +1,5 @@
 package com.example.ui.screens
 
-import android.content.Intent
 import androidx.compose.foundation.BorderStroke
 import androidx.compose.foundation.horizontalScroll
 import androidx.compose.foundation.layout.Arrangement
@@ -11,6 +10,7 @@ import androidx.compose.foundation.layout.Spacer
 import androidx.compose.foundation.layout.fillMaxSize
 import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.height
+import androidx.compose.foundation.layout.heightIn
 import androidx.compose.foundation.layout.width
 import androidx.compose.foundation.lazy.LazyColumn
 import androidx.compose.foundation.lazy.items
@@ -54,6 +54,7 @@ import com.example.ui.theme.AegisPanelElevated
 import com.example.ui.theme.AegisTextMuted
 import com.example.ui.theme.AegisTextPrimary
 import com.example.ui.theme.AegisTextSecondary
+import com.example.util.PriceFormatters
 import java.text.SimpleDateFormat
 import java.util.Date
 import java.util.Locale
@@ -85,7 +86,7 @@ fun LogsScreen(
                     horizontalArrangement = Arrangement.SpaceBetween,
                     verticalAlignment = Alignment.CenterVertically
                 ) {
-                    Column {
+                    Column(modifier = Modifier.weight(1f)) {
                         Text(
                             text = "Walk-Forward Validation",
                             style = MaterialTheme.typography.titleMedium,
@@ -97,12 +98,13 @@ fun LogsScreen(
                             color = AegisTextSecondary
                         )
                     }
+                    Spacer(modifier = Modifier.width(8.dp))
                     Button(
                         onClick = { onRunBacktest(state.selectedChartTimeframe) },
                         colors = ButtonDefaults.buttonColors(containerColor = AegisCyan, contentColor = AegisBackground),
                         shape = RoundedCornerShape(10.dp),
                         modifier = Modifier
-                            .height(42.dp)
+                            .heightIn(min = 48.dp)
                             .testTag("run_backtest_button")
                     ) {
                         Icon(Icons.Default.PlayArrow, contentDescription = null)
@@ -170,12 +172,12 @@ fun LogsScreen(
                             val exportText = filteredEntries.joinToString("\n") { e ->
                                 "[${fmt.format(Date(e.timestampMs))}] [${e.severity}] [${e.category}] ${e.title}: ${e.details}"
                             }.ifBlank { "No AEGIS journal entries." }
-                            val sendIntent = Intent(Intent.ACTION_SEND).apply {
-                                action = Intent.ACTION_SEND
-                                putExtra(Intent.EXTRA_TEXT, exportText)
-                                type = "text/plain"
-                            }
-                            context.startActivity(Intent.createChooser(sendIntent, "Export AEGIS Journal"))
+                            PriceFormatters.shareTextSafe(
+                                context = context,
+                                text = exportText,
+                                subject = "AEGIS Audit Journal",
+                                chooserTitle = "Export AEGIS Journal"
+                            )
                         },
                         border = BorderStroke(1.dp, AegisBorderSubtle),
                         shape = RoundedCornerShape(10.dp),

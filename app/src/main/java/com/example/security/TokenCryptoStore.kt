@@ -183,10 +183,14 @@ class TokenCryptoStore(context: Context) {
     }
 
     suspend fun saveDerivCredentials(appId: String, apiToken: String) {
+        val cleanToken = apiToken.trim()
+        val encrypted = if (cleanToken.isEmpty()) "" else encryptString(cleanToken)
         dataStore.edit { prefs ->
             prefs[KEY_CONNECTION_TYPE] = ConnectionType.DERIV_WEBSOCKET.name
             prefs[KEY_DERIV_APP_ID] = appId.trim().ifBlank { "1089" }
-            prefs[KEY_DERIV_TOKEN_ENC] = encryptString(apiToken.trim())
+            if (encrypted != null) {
+                prefs[KEY_DERIV_TOKEN_ENC] = encrypted
+            }
             prefs.remove(KEY_LEGACY_MT5_PASSWORD_ENC)
             prefs.remove(KEY_LEGACY_AUTO_EXECUTE)
             prefs.remove(KEY_LEGACY_ALLOW_LIVE_MT5)
@@ -194,11 +198,13 @@ class TokenCryptoStore(context: Context) {
     }
 
     suspend fun saveBridgeCredentials(baseUrl: String, authToken: String) {
+        val cleanToken = authToken.trim()
+        val encrypted = if (cleanToken.isNotEmpty()) encryptString(cleanToken) else null
         dataStore.edit { prefs ->
             prefs[KEY_CONNECTION_TYPE] = ConnectionType.AEGIS_BRIDGE.name
             prefs[KEY_BRIDGE_URL] = baseUrl.trim().trimEnd('/')
-            if (authToken.isNotBlank()) {
-                prefs[KEY_BRIDGE_TOKEN_ENC] = encryptString(authToken.trim())
+            if (encrypted != null) {
+                prefs[KEY_BRIDGE_TOKEN_ENC] = encrypted
             }
             prefs[KEY_BRIDGE_SESSION_ACTIVE] = true
             prefs.remove(KEY_LEGACY_MT5_PASSWORD_ENC)
@@ -216,6 +222,8 @@ class TokenCryptoStore(context: Context) {
         bridgeBaseUrl: String,
         bridgeAuthToken: String
     ) {
+        val cleanToken = bridgeAuthToken.trim()
+        val encrypted = if (cleanToken.isNotEmpty()) encryptString(cleanToken) else null
         dataStore.edit { prefs ->
             prefs[KEY_CONNECTION_TYPE] = ConnectionType.AEGIS_BRIDGE.name
             prefs[KEY_MT5_LOGIN] = login.trim()
@@ -224,8 +232,8 @@ class TokenCryptoStore(context: Context) {
             prefs[KEY_MT5_SYMBOL] = normalizeSupportedInstrument(symbol) ?: "XAUUSD"
             prefs[KEY_MT5_LOT_SIZE] = lotSize.coerceIn(0.01, 50.0)
             prefs[KEY_BRIDGE_URL] = bridgeBaseUrl.trim().trimEnd('/')
-            if (bridgeAuthToken.isNotBlank()) {
-                prefs[KEY_BRIDGE_TOKEN_ENC] = encryptString(bridgeAuthToken.trim())
+            if (encrypted != null) {
+                prefs[KEY_BRIDGE_TOKEN_ENC] = encrypted
             }
             prefs[KEY_BRIDGE_SESSION_ACTIVE] = true
             // Wipe any legacy password or persisted execution flags
@@ -312,6 +320,20 @@ class TokenCryptoStore(context: Context) {
         }
     }
 
+    private fun deleteBrokenKeystoreAlias() {
+        if (Build.FINGERPRINT.equals("robolectric", ignoreCase = true)) {
+            robolectricTestKeys.remove("${appContext.filesDir.absolutePath}:$KEY_ALIAS")
+        }
+        runCatching {
+            val keyStore = KeyStore.getInstance(ANDROID_KEYSTORE).apply { load(null) }
+            if (keyStore.containsAlias(KEY_ALIAS)) {
+                keyStore.deleteEntry(KEY_ALIAS)
+            }
+        }.onFailure { err ->
+            Log.w(TAG, "Failed deleting invalidated Keystore alias", err)
+        }
+    }
+
     private fun getOrCreateKey(): SecretKey {
         if (Build.FINGERPRINT.equals("robolectric", ignoreCase = true)) {
             return runCatching {
@@ -341,21 +363,31 @@ class TokenCryptoStore(context: Context) {
         return keyGenerator.generateKey()
     }
 
-    private fun encryptString(plainText: String): String {
+    private fun encryptWithCurrentKey(plainText: String): String {
+        val cipher = Cipher.getInstance(TRANSFORMATION)
+        cipher.init(Cipher.ENCRYPT_MODE, getOrCreateKey())
+        val iv = cipher.iv
+        val encrypted = cipher.doFinal(plainText.toByteArray(StandardCharsets.UTF_8))
+        val combined = ByteArray(1 + iv.size + encrypted.size)
+        combined[0] = iv.size.toByte()
+        System.arraycopy(iv, 0, combined, 1, iv.size)
+        System.arraycopy(encrypted, 0, combined, 1 + iv.size, encrypted.size)
+        return Base64.encodeToString(combined, Base64.NO_WRAP)
+    }
+
+    private fun encryptString(plainText: String): String? {
         if (plainText.isEmpty()) return ""
         return try {
-            val cipher = Cipher.getInstance(TRANSFORMATION)
-            cipher.init(Cipher.ENCRYPT_MODE, getOrCreateKey())
-            val iv = cipher.iv
-            val encrypted = cipher.doFinal(plainText.toByteArray(StandardCharsets.UTF_8))
-            val combined = ByteArray(1 + iv.size + encrypted.size)
-            combined[0] = iv.size.toByte()
-            System.arraycopy(iv, 0, combined, 1, iv.size)
-            System.arraycopy(encrypted, 0, combined, 1 + iv.size, encrypted.size)
-            Base64.encodeToString(combined, Base64.NO_WRAP)
-        } catch (e: Exception) {
-            Log.e(TAG, "Encryption failed", e)
-            ""
+            encryptWithCurrentKey(plainText)
+        } catch (firstErr: Exception) {
+            Log.w(TAG, "Primary encryption failed; regenerating Keystore alias and retrying once", firstErr)
+            deleteBrokenKeystoreAlias()
+            try {
+                encryptWithCurrentKey(plainText)
+            } catch (retryErr: Exception) {
+                Log.e(TAG, "Encryption failed after Keystore alias regeneration", retryErr)
+                null
+            }
         }
     }
 
@@ -364,6 +396,9 @@ class TokenCryptoStore(context: Context) {
         return try {
             val combined = Base64.decode(cipherText, Base64.NO_WRAP)
             val ivSize = combined[0].toInt()
+            if (ivSize <= 0 || 1 + ivSize >= combined.size) {
+                return "" to true
+            }
             val iv = combined.copyOfRange(1, 1 + ivSize)
             val encrypted = combined.copyOfRange(1 + ivSize, combined.size)
             val cipher = Cipher.getInstance(TRANSFORMATION)
@@ -371,6 +406,12 @@ class TokenCryptoStore(context: Context) {
             String(cipher.doFinal(encrypted), StandardCharsets.UTF_8) to false
         } catch (e: Exception) {
             Log.e(TAG, "Decryption failed for stored token", e)
+            if (e is android.security.keystore.KeyPermanentlyInvalidatedException ||
+                e is java.security.UnrecoverableKeyException ||
+                e is java.security.InvalidKeyException
+            ) {
+                deleteBrokenKeystoreAlias()
+            }
             "" to true
         }
     }

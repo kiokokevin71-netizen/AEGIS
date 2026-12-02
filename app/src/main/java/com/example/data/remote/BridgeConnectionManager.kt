@@ -739,6 +739,8 @@ class BridgeConnectionManager(
             } else {
                 BridgeMonitorForegroundService.stop(appContext)
             }
+        }.onFailure { err ->
+            Log.w(TAG, "Unable to sync foreground service state (enabled=$enabled, active=$active)", err)
         }
     }
 

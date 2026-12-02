@@ -2,8 +2,8 @@ package com.example.ui.screens
 
 import android.Manifest
 import android.content.Context
-import android.content.Intent
 import android.content.pm.PackageManager
+import com.example.util.PriceFormatters
 import android.os.Build
 import androidx.activity.compose.rememberLauncherForActivityResult
 import androidx.activity.result.contract.ActivityResultContracts
@@ -1134,7 +1134,7 @@ fun SettingsScreen(
                             val result = onScanChartNow(state.selectedChartTimeframe)
                             scanFeedback = if (result != null) {
                                 "Scanned ${result.symbol} (${result.timeframe}): ${result.direction.label} @ ${
-                                    String.format(Locale.US, "%.2f", result.entryPrice)
+                                    PriceFormatters.formatPrice(result.entryPrice, result.symbol)
                                 }"
                             } else {
                                 "Connect your MT5 Bridge with >= 30 live candles to scan."
@@ -1319,10 +1319,10 @@ private fun ScannedSignalItemCard(
         Spacer(modifier = Modifier.height(6.dp))
 
         Text(
-            text = "Entry ${String.format(Locale.US, "%.2f", signal.entryPrice)} | SL ${
-                signal.stopLoss?.let { String.format(Locale.US, "%.2f", it) } ?: "--"
+            text = "Entry ${PriceFormatters.formatPrice(signal.entryPrice, signal.symbol)} | SL ${
+                signal.stopLoss?.let { PriceFormatters.formatPrice(it, signal.symbol) } ?: "--"
             } | TP ${
-                signal.takeProfit?.let { String.format(Locale.US, "%.2f", it) } ?: "--"
+                signal.takeProfit?.let { PriceFormatters.formatPrice(it, signal.symbol) } ?: "--"
             }${signal.riskRewardRatio?.let { " | RR ${String.format(Locale.US, "%.2f", it)}" } ?: ""}",
             style = MaterialTheme.typography.labelMedium,
             color = AegisCyan
@@ -1337,13 +1337,10 @@ private fun ScannedSignalItemCard(
 }
 
 private fun shareTextIntent(context: Context, text: String) {
-    val sendIntent = Intent(Intent.ACTION_SEND).apply {
-        action = Intent.ACTION_SEND
-        putExtra(Intent.EXTRA_TEXT, text)
-        putExtra(Intent.EXTRA_SUBJECT, "AEGIS Live MT5 Trading Signal")
-        type = "text/plain"
-    }
-    val chooser = Intent.createChooser(sendIntent, "Share MT5 Trading Signal")
-    chooser.addFlags(Intent.FLAG_ACTIVITY_NEW_TASK)
-    context.startActivity(chooser)
+    PriceFormatters.shareTextSafe(
+        context = context,
+        text = text,
+        subject = "AEGIS Live MT5 Trading Signal",
+        chooserTitle = "Share MT5 Trading Signal"
+    )
 }

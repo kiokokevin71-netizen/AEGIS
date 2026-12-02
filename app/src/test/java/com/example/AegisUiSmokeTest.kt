@@ -1,5 +1,8 @@
 package com.example
 
+import androidx.compose.foundation.layout.Box
+import androidx.compose.foundation.layout.width
+import androidx.compose.ui.Modifier
 import androidx.compose.ui.test.assertIsDisplayed
 import androidx.compose.ui.test.hasTestTag
 import androidx.compose.ui.test.junit4.createComposeRule
@@ -9,6 +12,7 @@ import androidx.compose.ui.test.performClick
 import androidx.compose.ui.test.performScrollTo
 import androidx.compose.ui.test.performScrollToIndex
 import androidx.compose.ui.test.performScrollToNode
+import androidx.compose.ui.unit.dp
 import com.example.domain.model.AccountTelemetry
 import com.example.domain.model.AegisAlert
 import com.example.domain.model.AiInsightState
@@ -19,6 +23,7 @@ import com.example.domain.model.BridgeConnectionState
 import com.example.domain.model.ClosedTrade
 import com.example.domain.model.ConnectionStatus
 import com.example.domain.model.DrawdownSample
+import com.example.domain.model.MarketQuote
 import com.example.domain.model.MarketRegime
 import com.example.domain.model.OpenPosition
 import com.example.domain.model.RiskConfig
@@ -1039,5 +1044,56 @@ class AegisUiSmokeTest {
         composeTestRule.onNodeWithTag("signal_card_sig_arch_btc").assertDoesNotExist()
         composeTestRule.onNodeWithTag("signals_screen").performScrollToNode(hasTestTag("archived_signals_section"))
         composeTestRule.onNodeWithTag("archived_signals_section").assertIsDisplayed()
+    }
+
+    @Test
+    fun `markets screen at 360dp compact phone width renders readable M1 M5 M15 chips and 5-decimal EURUSD quotes`() {
+        val state = AegisUiState(
+            account = AccountTelemetry(
+                connectionStatus = ConnectionStatus.CONNECTED,
+                isVirtual = true,
+                selectedInstrument = "EURUSD"
+            ),
+            quote = MarketQuote(
+                symbol = "EURUSD",
+                displayName = "EUR/USD",
+                pipSize = 0.0001,
+                bid = 1.08542,
+                ask = 1.08556,
+                spreadPoints = 14.0,
+                atr14 = 0.00125,
+                ema9 = 1.08531,
+                ema21 = 1.08498,
+                rsi14 = 56.2
+            ),
+            selectedChartTimeframe = "M15"
+        )
+
+        composeTestRule.setContent {
+            AegisTheme {
+                Box(modifier = Modifier.width(360.dp)) {
+                    MarketsScreen(
+                        state = state,
+                        onSelectTimeframe = {},
+                        onTriggerGeminiBriefing = {}
+                    )
+                }
+            }
+        }
+
+        composeTestRule.waitForIdle()
+        composeTestRule.onNodeWithText("1.08542").assertIsDisplayed()
+        composeTestRule.onNodeWithText("1.08556").assertIsDisplayed()
+        composeTestRule.onNodeWithText("0.00125").assertIsDisplayed()
+
+        listOf("M1", "M5", "M15").forEach { tf ->
+            val chipNode = composeTestRule.onNodeWithTag("tf_chip_$tf")
+            chipNode.assertIsDisplayed()
+            composeTestRule.onNodeWithText(tf, useUnmergedTree = true).assertIsDisplayed()
+            val widthDp = with(composeTestRule.density) {
+                chipNode.fetchSemanticsNode().boundsInRoot.width.toDp()
+            }
+            assertEquals("Expected $tf chip width ($widthDp) >= 40.dp", true, widthDp >= 40.dp)
+        }
     }
 }

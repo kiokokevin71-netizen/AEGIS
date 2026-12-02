@@ -62,7 +62,7 @@ class AuthRepository(
 
     fun currentUser(): AuthUser? = auth.currentUser?.toAuthUser()
 
-    suspend fun attemptAutoSignIn(): AuthSignInResult {
+    suspend fun attemptAutoSignIn(activityContext: Context = context): AuthSignInResult {
         if (auth.currentUser != null) {
             return AuthSignInResult.Success(auth.currentUser!!.toAuthUser())
         }
@@ -80,7 +80,7 @@ class AuthRepository(
         return try {
             val result = credentialManager.getCredential(
                 request = request,
-                context = context
+                context = activityContext
             )
             val credential = result.credential
             if (credential is CustomCredential &&

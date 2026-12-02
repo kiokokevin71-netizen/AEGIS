@@ -556,7 +556,8 @@ fun XauUsdCandlestickChart(
         Canvas(modifier = Modifier.fillMaxSize()) {
             val minPrice = visible.minOf { it.low }
             val maxPrice = visible.maxOf { it.high }
-            val pad = max((maxPrice - minPrice) * 0.08, 0.05)
+            val minPad = if (maxPrice > 0.0) maxPrice * 1e-5 else 1e-5
+            val pad = max((maxPrice - minPrice) * 0.08, minPad)
             val lowBound = minPrice - pad
             val highBound = maxPrice + pad
             val priceRange = max(highBound - lowBound, 1e-5)

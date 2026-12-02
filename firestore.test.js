@@ -43,6 +43,8 @@ function validSignalPayload(overrides = {}) {
     quoteAgeSec: 1,
     validationPassed: true,
     validationReasons: [],
+    instrumentLockGeneration: 1,
+    archived: false,
     candleEpoch: 1732700000,
     createdEpoch: 1732700005,
     expiresEpoch: 1732700605,
@@ -148,9 +150,35 @@ test("Owner can create/read/update signal lifecycle without mutating createdAt o
       status: "EXECUTED",
       executionTicket: 987654,
       executionIntentId: "intent-abc",
+      instrumentLockGeneration: 1,
+      archived: false,
       updatedEpoch: 1732700020,
       updatedAt: new Date(Date.now() - 500),
     })
+  );
+
+  // Archiving / invalidating signal on instrument switch is allowed
+  await assertSucceeds(
+    sigRef.update({
+      status: "CANCELLED",
+      archived: true,
+      invalidatedReason: "Instrument switched to EURUSD (gen 2)",
+      instrumentLockGeneration: 2,
+      updatedEpoch: 1732700030,
+      updatedAt: new Date(Date.now() - 400),
+    })
+  );
+
+  // Invalid lock metadata types/bounds fail
+  await assertFails(
+    aliceDb.collection("users").doc(ALICE_UID).collection("signals").doc("sig-bad-gen").set(
+      validSignalPayload({ instrumentLockGeneration: 0 })
+    )
+  );
+  await assertFails(
+    aliceDb.collection("users").doc(ALICE_UID).collection("signals").doc("sig-bad-arch").set(
+      validSignalPayload({ archived: "yes" })
+    )
   );
 
   // Tampering with createdAt or ghost field fails

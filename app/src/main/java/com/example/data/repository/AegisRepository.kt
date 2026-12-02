@@ -54,6 +54,7 @@ import com.example.security.StoredConnectionConfig
 import com.example.security.TokenCryptoStore
 import com.example.util.AlertNotificationManager
 import com.example.util.DateFormatters
+import com.example.util.PriceFormatters
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.ExperimentalCoroutinesApi
@@ -67,6 +68,7 @@ import kotlinx.coroutines.flow.asStateFlow
 import kotlinx.coroutines.flow.combine
 import kotlinx.coroutines.flow.distinctUntilChanged
 import kotlinx.coroutines.flow.flatMapLatest
+import kotlinx.coroutines.flow.flowOf
 import kotlinx.coroutines.flow.flowOn
 import kotlinx.coroutines.flow.map
 import kotlinx.coroutines.flow.stateIn
@@ -139,7 +141,21 @@ class AegisRepository(
         }
         .stateIn(scope, SharingStarted.Eagerly, emptyList())
 
-    val pendingOrders: StateFlow<List<PendingOrder>> = bridgeClient.pendingOrders
+    val pendingOrders: StateFlow<List<PendingOrder>> = storedConfig
+        .flatMapLatest { cfg ->
+            when (cfg.connectionType) {
+                ConnectionType.AEGIS_BRIDGE -> {
+                    val activeInst = normalizeSupportedInstrument(cfg.mt5Symbol) ?: "XAUUSD"
+                    bridgeClient.pendingOrders.map { orders ->
+                        orders.filter { o ->
+                            val oInst = normalizeSupportedInstrument(o.symbol)
+                            oInst == null || oInst == activeInst
+                        }
+                    }
+                }
+                ConnectionType.DERIV_WEBSOCKET -> flowOf(emptyList())
+            }
+        }
         .stateIn(scope, SharingStarted.Eagerly, emptyList())
 
     val bridgeDiagnostics: StateFlow<BridgeDiagnostics?> = bridgeClient.diagnostics
@@ -517,12 +533,14 @@ class AegisRepository(
                 if (dedupKey == lastProcessedSignalKey) return@collect
                 lastProcessedSignalKey = dedupKey
 
+                val bid = snap.quote.bid
                 val entry = if (action == SignalDirection.BUY) {
-                    snap.quote.ask ?: snap.quote.bid
+                    snap.quote.ask ?: bid
                 } else {
-                    snap.quote.bid
-                } ?: return@collect
-                val atr = snap.quote.atr14 ?: 1.0
+                    bid
+                }
+                val atr = snap.quote.atr14?.takeIf { it.isFinite() && it > 0.0 }
+                    ?: kotlin.math.max(snap.quote.pipSize * 15.0, 0.0005)
                 val slDist = atr * snap.stop.adaptiveMultiplier
                 val leaderProposal = snap.proposals.firstOrNull { it.direction == action }
                 val sl = leaderProposal?.initialStopProposal ?: if (action == SignalDirection.BUY) {
@@ -534,6 +552,21 @@ class AegisRepository(
                     entry + slDist * 1.8
                 } else {
                     entry - slDist * 1.8
+                }
+
+                val validGeometry = if (action == SignalDirection.BUY) {
+                    sl > 0.0 && tp > 0.0 && sl < entry && tp > entry
+                } else {
+                    sl > 0.0 && tp > 0.0 && tp < entry && sl > entry
+                }
+                if (!validGeometry) {
+                    appendJournal(
+                        category = JournalCategory.RISK_VETO,
+                        severity = JournalSeverity.WARNING,
+                        title = "Invalid Signal Geometry Rejected",
+                        details = "${action.label} ${snap.quote.symbol} rejected (entry=$entry, sl=$sl, tp=$tp)."
+                    )
+                    return@collect
                 }
 
                 val execStatus = SignalStatus.DETECTED.label
@@ -573,7 +606,7 @@ class AegisRepository(
                     category = JournalCategory.SIGNAL,
                     severity = JournalSeverity.INFO,
                     title = "Chart Signal: ${action.label} ${snap.quote.symbol}",
-                    details = "${snap.coord.consensusSummary} @ ${String.format(Locale.US, "%.2f", entry)} • $execStatus"
+                    details = "${snap.coord.consensusSummary} @ ${PriceFormatters.formatPrice(entry, snap.quote.symbol, snap.quote.pipSize)} • $execStatus"
                 )
 
                 if (snap.cfg.autoShareSignalsEnabled && snap.cfg.signalWebhookUrl.isNotBlank() && sharedSignalIds.add(signal.id)) {
@@ -920,19 +953,28 @@ class AegisRepository(
         val analytics = AgentEngine.computeAnalytics(closedTrades.value)
         val proposals = AgentEngine.evaluateAgents(scanQuote, analytics, true)
         val coord = AgentEngine.arbitrate(proposals, scanQuote, true)
-        val atr = Indicators.latestAtr(tfCandles, 14) ?: quote.atr14 ?: 1.0
+        val atr = Indicators.latestAtr(tfCandles, 14)
+            ?: quote.atr14?.takeIf { it.isFinite() && it > 0.0 }
+            ?: kotlin.math.max(quote.pipSize * 15.0, 0.0005)
         val entry = if (coord.action == SignalDirection.BUY) (quote.ask ?: quote.bid) else quote.bid
         val slDist = atr * 1.5
-        val sl = when (coord.action) {
+        val rawSl = when (coord.action) {
             SignalDirection.BUY -> entry - slDist
             SignalDirection.SELL -> entry + slDist
             else -> null
         }
-        val tp = when (coord.action) {
+        val rawTp = when (coord.action) {
             SignalDirection.BUY -> entry + slDist * 1.8
             SignalDirection.SELL -> entry - slDist * 1.8
             else -> null
         }
+        val validOrderStops = when (coord.action) {
+            SignalDirection.BUY -> rawSl != null && rawTp != null && rawSl > 0.0 && rawTp > 0.0 && rawSl < entry && rawTp > entry
+            SignalDirection.SELL -> rawSl != null && rawTp != null && rawSl > 0.0 && rawTp > 0.0 && rawTp < entry && rawSl > entry
+            else -> true
+        }
+        val sl = if (validOrderStops) rawSl else null
+        val tp = if (validOrderStops) rawTp else null
         val epoch = tfCandles.lastOrNull()?.epochSec ?: (System.currentTimeMillis() / 1000L)
         val rr = if (sl != null && sl != entry && tp != null) kotlin.math.abs(tp - entry) / kotlin.math.abs(entry - sl) else null
         val sig = ScannedSignal(
@@ -971,7 +1013,7 @@ class AegisRepository(
             JournalCategory.SIGNAL,
             JournalSeverity.INFO,
             "Chart Scan ($timeframe): ${coord.action.label} $activeInst",
-            "${coord.consensusSummary} @ ${String.format(Locale.US, "%.2f", entry)}"
+            "${coord.consensusSummary} @ ${PriceFormatters.formatPrice(entry, activeInst, quote.pipSize)}"
         )
         return sig
     }
@@ -992,9 +1034,9 @@ class AegisRepository(
             appendLine("Instrument: ${signal.symbol} (${signal.timeframe})")
             appendLine("Lock Generation: #$activeGen")
             appendLine("Direction: ${signal.direction.label}")
-            appendLine("Entry: ${String.format(Locale.US, "%.2f", signal.entryPrice)}")
-            appendLine("Stop Loss: ${signal.stopLoss?.let { String.format(Locale.US, "%.2f", it) } ?: "--"}")
-            appendLine("Take Profit: ${signal.takeProfit?.let { String.format(Locale.US, "%.2f", it) } ?: "--"}")
+            appendLine("Entry: ${PriceFormatters.formatPrice(signal.entryPrice, signal.symbol)}")
+            appendLine("Stop Loss: ${signal.stopLoss?.let { PriceFormatters.formatPrice(it, signal.symbol) } ?: "--"}")
+            appendLine("Take Profit: ${signal.takeProfit?.let { PriceFormatters.formatPrice(it, signal.symbol) } ?: "--"}")
             appendLine("Risk/Reward: $rrText")
             appendLine("Strategy: ${signal.strategy}")
             appendLine("Confidence: ${(signal.confidence * 100).toInt()}% • Regime: ${signal.regime.label}")
